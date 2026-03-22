@@ -359,18 +359,22 @@ static void dequant_matvec_q6_k(const void *A, const float *x, float *y,
             float d = *(const __fp16 *)(blk + 208);
             uint32_t base = b * 256;
 
-            // Reference: iterate in 2 groups of 128, each with 4 sub-groups of 32
+            // Two groups of 128 elements, pointers advance per group
             for (int n = 0; n < 256; n += 128) {
+                int ql_off = n / 2;   // 0 or 64
+                int qh_off = n / 4;   // 0 or 32
+                int sc_off = n / 16;  // 0 or 8
                 for (int l = 0; l < 32; l++) {
-                    int is = n / 16 + l / 16;
-                    int8_t q1 = (int8_t)((ql[n/2 + l +  0] & 0xF) | (((qh[n/4 + l +  0] >> 0) & 3) << 4)) - 32;
-                    int8_t q2 = (int8_t)((ql[n/2 + l + 32] & 0xF) | (((qh[n/4 + l +  0] >> 2) & 3) << 4)) - 32;
-                    int8_t q3 = (int8_t)((ql[n/2 + l +  0] >> 4)  | (((qh[n/4 + l + 32] >> 0) & 3) << 4)) - 32;
-                    int8_t q4 = (int8_t)((ql[n/2 + l + 32] >> 4)  | (((qh[n/4 + l + 32] >> 2) & 3) << 4)) - 32;
-                    sum += d * sc[is + 0] * q1 * x[base + n + l +  0];
-                    sum += d * sc[is + 2] * q2 * x[base + n + l + 32];
-                    sum += d * sc[is + 4] * q3 * x[base + n + l + 64];
-                    sum += d * sc[is + 6] * q4 * x[base + n + l + 96];
+                    int is = l / 16;
+                    // Each qh byte stores 4 x 2-bit high values via shifts 0,2,4,6
+                    int8_t q1 = (int8_t)((ql[ql_off + l] & 0xF)     | (((qh[qh_off + l] >> 0) & 3) << 4)) - 32;
+                    int8_t q2 = (int8_t)((ql[ql_off + l + 32] & 0xF)| (((qh[qh_off + l] >> 2) & 3) << 4)) - 32;
+                    int8_t q3 = (int8_t)((ql[ql_off + l] >> 4)      | (((qh[qh_off + l] >> 4) & 3) << 4)) - 32;
+                    int8_t q4 = (int8_t)((ql[ql_off + l + 32] >> 4) | (((qh[qh_off + l] >> 6) & 3) << 4)) - 32;
+                    sum += d * sc[sc_off + is + 0] * q1 * x[base + n + l];
+                    sum += d * sc[sc_off + is + 2] * q2 * x[base + n + l + 32];
+                    sum += d * sc[sc_off + is + 4] * q3 * x[base + n + l + 64];
+                    sum += d * sc[sc_off + is + 6] * q4 * x[base + n + l + 96];
                 }
             }
         }
@@ -411,6 +415,24 @@ static void expert_matvec_stream(GGUFFile *gf, const TensorInfo *t, uint32_t exp
         case 13: dequant_matvec_q5_k(weight_buf, x, y, rows, cols); break;
         default: fprintf(stderr, "Unsupported expert type %u\n", t->type); break;
     }
+}
+
+// ============================================================================
+// Debug Helpers
+// ============================================================================
+
+static int debug_token = 0;
+
+static void debug_vec(const char *label, const float *v, int n) {
+    if (!debug_token) return;
+    float mn = v[0], mx = v[0], sum = 0;
+    for (int i = 0; i < n; i++) {
+        if (v[i] < mn) mn = v[i];
+        if (v[i] > mx) mx = v[i];
+        sum += v[i];
+    }
+    fprintf(stderr, "  [%s] n=%d min=%.6f max=%.6f mean=%.6f first=[%.6f,%.6f,%.6f]\n",
+            label, n, mn, mx, sum/n, v[0], v[1], v[2]);
 }
 
 // ============================================================================
@@ -536,9 +558,11 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
 
     // 1. Norm
     rms_norm(s->hidden, (const float*)tdata(gf, norm_w), s->norm_out, HIDDEN_DIM);
+    if (debug_token && L == 0) debug_vec("dn_L0_norm", s->norm_out, HIDDEN_DIM);
 
     // 2. Projections
     tensor_matvec(gf, qkv_w, s->norm_out, s->dn_qkv, DN_QKV_DIM, HIDDEN_DIM);
+    if (debug_token && L == 0) debug_vec("dn_L0_qkv", s->dn_qkv, DN_QKV_DIM);
     tensor_matvec(gf, gate_w, s->norm_out, s->dn_gate, DN_GATE_DIM, HIDDEN_DIM);
     tensor_matvec(gf, alpha_w, s->norm_out, s->dn_alpha_proj, DN_NUM_V_HEADS, HIDDEN_DIM);
     tensor_matvec(gf, beta_w, s->norm_out, s->dn_beta, DN_NUM_V_HEADS, HIDDEN_DIM);
@@ -557,6 +581,7 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
             sum += cs[ch * DN_CONV_KERNEL + k] * cw[ch * DN_CONV_KERNEL + k];
         s->dn_qkv[ch] = silu_scalar(sum);
     }
+    if (debug_token && L == 0) debug_vec("dn_L0_conv", s->dn_qkv, DN_QKV_DIM);
 
     // 4. Split QKV: Q[16*128], K[16*128], V[32*128]
     float *q = s->dn_qkv;                              // reuse in place
@@ -629,6 +654,7 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
     }
 
     // 8. Gated output: rms_norm(output) * silu(gate)
+    if (debug_token && L == 0) debug_vec("dn_L0_raw_output", s->dn_output, DN_GATE_DIM);
     const float *snw = (const float*)tdata(gf, snorm);
     for (int h = 0; h < DN_NUM_V_HEADS; h++) {
         float *oh = s->dn_output + h * DN_V_DIM;
@@ -637,6 +663,7 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
         for (int i = 0; i < DN_V_DIM; i++)
             oh[i] *= silu_scalar(gh[i]);
     }
+    if (debug_token && L == 0) debug_vec("dn_L0_gated_output", s->dn_output, DN_GATE_DIM);
 
     // 9. Output projection: [4096] -> [2048]
     tensor_matvec(gf, out_w, s->dn_output, s->scratch, HIDDEN_DIM, DN_GATE_DIM);
@@ -865,20 +892,6 @@ static void embed_token(const GGUFFile *gf, uint32_t token_id, float *out) {
 // Token Generation
 // ============================================================================
 
-static int debug_token = 0; // set to 1 for first token debug
-
-static void debug_vec(const char *label, const float *v, int n) {
-    if (!debug_token) return;
-    float mn = v[0], mx = v[0], sum = 0;
-    for (int i = 0; i < n; i++) {
-        if (v[i] < mn) mn = v[i];
-        if (v[i] > mx) mx = v[i];
-        sum += v[i];
-    }
-    fprintf(stderr, "  [%s] n=%d min=%.6f max=%.6f mean=%.6f first=[%.6f,%.6f,%.6f]\n",
-            label, n, mn, mx, sum/n, v[0], v[1], v[2]);
-}
-
 static uint32_t forward_token(InferState *s, GGUFFile *gf,
                                uint32_t token_id, uint32_t pos) {
     // 1. Embedding
@@ -886,7 +899,8 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf,
     debug_vec("embed", s->hidden, HIDDEN_DIM);
 
     // 2. Layers
-    for (int L = 0; L < NUM_LAYERS; L++) {
+    int num_layers_to_run = NUM_LAYERS; // can reduce for debugging
+    for (int L = 0; L < num_layers_to_run; L++) {
         if ((L % FULL_ATTN_INTERVAL) == FULL_ATTN_OFFSET) {
             forward_full_attn(s, gf, L, pos);
         } else {
@@ -897,9 +911,16 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf,
 
         forward_moe(s, gf, L);
 
-        if (debug_token && L < 3)
-            debug_vec(L == 0 ? "after_moe_L0" : L == 1 ? "after_moe_L1" : "after_moe_L2",
-                     s->hidden, HIDDEN_DIM);
+        // Debug: check for NaN/explosion per layer
+        if (debug_token) {
+            float mx = 0;
+            for (int i = 0; i < HIDDEN_DIM; i++) {
+                float a = fabsf(s->hidden[i]);
+                if (a > mx) mx = a;
+            }
+            if (L % 10 == 0 || L == NUM_LAYERS-1 || mx > 100)
+                fprintf(stderr, "  [L%d] max_abs=%.2f\n", L, mx);
+        }
     }
 
     debug_vec("final_hidden", s->hidden, HIDDEN_DIM);
@@ -972,20 +993,38 @@ int main(int argc, const char *argv[]) {
 
         InferState *state = state_init();
 
-        // Tokenize
+        // Tokenize with chat template:
+        // <|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n
         uint32_t tokens[MAX_SEQ_LEN];
-        uint32_t n_tok = tokenize(gf, prompt, tokens, MAX_SEQ_LEN);
-        printf("Prompt: \"%s\" (%u tokens)\n\n", prompt, n_tok);
+        uint32_t n_tok = 0;
+        // Chat template prefix
+        tokens[n_tok++] = 248045; // <|im_start|>
+        tokens[n_tok++] = 846;   // user
+        tokens[n_tok++] = 198;   // \n
+        // Tokenize the actual prompt
+        uint32_t prompt_toks = tokenize(gf, prompt, tokens + n_tok, MAX_SEQ_LEN - n_tok);
+        n_tok += prompt_toks;
+        // Chat template suffix
+        tokens[n_tok++] = 248046; // <|im_end|>
+        tokens[n_tok++] = 198;   // \n
+        tokens[n_tok++] = 248045; // <|im_start|>
+        tokens[n_tok++] = 74455; // assistant
+        tokens[n_tok++] = 198;   // \n
+
+        printf("Prompt: \"%s\" (%u tokens with chat template)\n\n", prompt, n_tok);
 
         // Prefill
-        printf("--- Output ---\n%s", prompt);
+        printf("--- Output ---\n");
         fflush(stdout);
 
         clock_gettime(CLOCK_MONOTONIC, &ts0);
-        debug_token = 1; // enable debug for first token
+        debug_token = 0;
         uint32_t next = 0;
-        for (uint32_t i = 0; i < n_tok; i++)
+        for (uint32_t i = 0; i < n_tok; i++) {
             next = forward_token(state, gf, tokens[i], i);
+            fprintf(stderr, "  prefill[%u] token_in=%u -> predicted=%u ('%s')\n",
+                    i, tokens[i], next, gf->tokens[next]);
+        }
         clock_gettime(CLOCK_MONOTONIC, &ts1);
         double pf = (ts1.tv_sec-ts0.tv_sec) + (ts1.tv_nsec-ts0.tv_nsec)/1e9;
         printf("\n[Prefill: %u tok in %.2f s = %.2f tok/s]\n", n_tok, pf, n_tok/pf);
