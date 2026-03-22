@@ -1,6 +1,6 @@
 CC = clang
-CFLAGS = -O2 -fobjc-arc -Wall -Wno-unused-variable
-FRAMEWORKS = -framework Metal -framework Foundation -framework CoreGraphics
+CFLAGS = -O2 -fobjc-arc -Wall -Wno-unused-variable -DACCELERATE_NEW_LAPACK
+FRAMEWORKS = -framework Foundation -framework Accelerate
 LDFLAGS = $(FRAMEWORKS) -lm
 
 TARGET = flash_infer
@@ -10,7 +10,7 @@ SRC = infer.m
 
 all: $(TARGET)
 
-$(TARGET): $(SRC) shaders.metal
+$(TARGET): $(SRC)
 	$(CC) $(CFLAGS) $(SRC) -o $(TARGET) $(LDFLAGS)
 
 run: $(TARGET)

@@ -1,1417 +1,1021 @@
 // Flash Inference Engine for Qwen3.5-35B-A3B
-// Expert streaming from SSD via mmap, Metal GPU compute
-// No frameworks, no Python in hot path
+// Expert streaming from NVMe SSD via pread(), CPU compute + Metal for LM head
+// NEVER loads entire model into memory. Only shared layers resident (~2.5GB).
+// Expert weights streamed on-demand per token per layer.
 
 #import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
-#import <sys/mman.h>
+#import <Accelerate/Accelerate.h>
 #import <sys/stat.h>
+#import <fcntl.h>
 #import <math.h>
 #import <time.h>
+#import <pthread.h>
 
 // ============================================================================
-// Model Constants (Qwen3.5-35B-A3B)
+// Model Constants
 // ============================================================================
 #define HIDDEN_DIM       2048
 #define NUM_LAYERS       40
 #define VOCAB_SIZE       248320
 
-// Full attention layers (every 4th starting at 3)
 #define FULL_ATTN_INTERVAL  4
 #define FULL_ATTN_OFFSET    3
-#define NUM_FULL_ATTN       10
-#define NUM_DELTANET        30
 
-// Full attention params
 #define NUM_Q_HEADS      16
 #define NUM_KV_HEADS     2
 #define HEAD_DIM_ATTN    256
 #define ROPE_DIM         64
 #define ROPE_THETA       10000000.0f
 
-// DeltaNet params
 #define DN_NUM_K_HEADS   16
 #define DN_NUM_V_HEADS   32
 #define DN_K_DIM         128
 #define DN_V_DIM         128
-#define DN_QKV_DIM       8192   // 16*128 + 16*128 + 32*128
-#define DN_GATE_DIM      4096   // 32*128
+#define DN_QKV_DIM       8192
+#define DN_GATE_DIM      4096
 #define DN_CONV_KERNEL   4
 
-// MoE params
 #define NUM_EXPERTS      256
 #define TOP_K_EXPERTS    8
 #define EXPERT_FFN_DIM   512
 #define SHARED_FFN_DIM   512
 
-// Quantization block sizes
 #define QK_K             256
-#define Q4_K_BLOCK_SIZE  144
-#define Q5_K_BLOCK_SIZE  176
-#define Q8_0_BLOCK_SIZE  34
+#define Q4_K_BS          144
+#define Q5_K_BS          176
+#define Q8_0_BS          34
 #define QK8_0            32
-#define Q6_K_BLOCK_SIZE  210
+#define Q6_K_BS          210
 
-// KV cache
 #define MAX_SEQ_LEN      4096
 
-// ============================================================================
-// GGUF Format Parsing
-// ============================================================================
+#define EPS 1e-6f
 
-typedef enum {
-    GGUF_TYPE_UINT8 = 0, GGUF_TYPE_INT8 = 1, GGUF_TYPE_UINT16 = 2,
-    GGUF_TYPE_INT16 = 3, GGUF_TYPE_UINT32 = 4, GGUF_TYPE_INT32 = 5,
-    GGUF_TYPE_FLOAT32 = 6, GGUF_TYPE_BOOL = 7, GGUF_TYPE_STRING = 8,
-    GGUF_TYPE_ARRAY = 9, GGUF_TYPE_UINT64 = 10, GGUF_TYPE_INT64 = 11,
-    GGUF_TYPE_FLOAT64 = 12
-} GGUFValueType;
-
-typedef enum {
-    GGML_TYPE_F32 = 0, GGML_TYPE_F16 = 1, GGML_TYPE_Q4_0 = 2,
-    GGML_TYPE_Q4_1 = 3, GGML_TYPE_Q5_0 = 6, GGML_TYPE_Q5_1 = 7,
-    GGML_TYPE_Q8_0 = 8, GGML_TYPE_Q8_1 = 9,
-    GGML_TYPE_Q2_K = 10, GGML_TYPE_Q3_K = 11, GGML_TYPE_Q4_K = 12,
-    GGML_TYPE_Q5_K = 13, GGML_TYPE_Q6_K = 14, GGML_TYPE_Q8_K = 15,
-    GGML_TYPE_BF16 = 30
-} GGMLType;
+// ============================================================================
+// GGUF Parsing
+// ============================================================================
 
 typedef struct {
     char name[128];
     uint32_t n_dims;
     uint64_t dims[4];
     uint32_t type;
-    uint64_t offset;    // offset from start of tensor data section
-    uint64_t data_size; // computed size in bytes
+    uint64_t offset;
+    uint64_t data_size;
 } TensorInfo;
 
-static uint64_t ggml_type_size(uint32_t type, uint64_t n_elements) {
+typedef struct {
+    int fd;                      // kept open for pread() on expert weights
+    uint64_t tensor_data_offset; // file offset where tensor data begins
+    TensorInfo *tensors;
+    uint32_t n_tensors;
+    char **tokens;
+    uint32_t n_tokens;
+
+    // Non-expert tensor data loaded into memory (~2.5 GB)
+    // Key: tensor index -> malloc'd buffer (NULL for expert tensors)
+    void **tensor_bufs;
+
+    // Pre-allocated expert weight buffers for pread() streaming
+    // gate/up: [EXPERT_FFN_DIM, HIDDEN_DIM] Q4_K per expert
+    // down:    [HIDDEN_DIM, EXPERT_FFN_DIM] Q5_K per expert
+    void *expert_gate_buf;  // single expert gate weights buffer
+    void *expert_up_buf;    // single expert up weights buffer
+    void *expert_down_buf;  // single expert down weights buffer
+} GGUFFile;
+
+static uint64_t type_size(uint32_t type, uint64_t n) {
     switch (type) {
-        case GGML_TYPE_F32:  return n_elements * 4;
-        case GGML_TYPE_F16:  return n_elements * 2;
-        case GGML_TYPE_Q8_0: return (n_elements / QK8_0) * Q8_0_BLOCK_SIZE;
-        case GGML_TYPE_Q4_K: return (n_elements / QK_K) * Q4_K_BLOCK_SIZE;
-        case GGML_TYPE_Q5_K: return (n_elements / QK_K) * Q5_K_BLOCK_SIZE;
-        case GGML_TYPE_Q6_K: return (n_elements / QK_K) * Q6_K_BLOCK_SIZE;
+        case 0:  return n * 4;      // F32
+        case 1:  return n * 2;      // F16
+        case 8:  return (n / 32) * 34;   // Q8_0
+        case 12: return (n / 256) * 144; // Q4_K
+        case 13: return (n / 256) * 176; // Q5_K
+        case 14: return (n / 256) * 210; // Q6_K
         default: return 0;
     }
 }
 
-// ============================================================================
-// GGUF File State
-// ============================================================================
-
-typedef struct {
-    int fd;
-    void *mmap_base;
-    size_t mmap_size;
-    const char *tensor_data_base; // pointer to start of tensor data
-
-    TensorInfo *tensors;
-    uint32_t n_tensors;
-
-    // Token table for tokenizer
-    char **tokens;
-    uint32_t n_tokens;
-    float *token_scores;
-} GGUFFile;
-
-static const char *read_gguf_string(const char **ptr) {
-    uint64_t len = *(const uint64_t *)(*ptr);
-    *ptr += 8;
-    const char *str = *ptr;
-    *ptr += len;
-    return str;
-}
-
-static uint64_t read_gguf_string_len(const char **ptr) {
-    uint64_t len = *(const uint64_t *)(*ptr);
-    *ptr += 8;
-    return len;
-}
-
-static void skip_gguf_value(const char **ptr, uint32_t type) {
-    switch (type) {
-        case GGUF_TYPE_UINT8:  case GGUF_TYPE_INT8:  case GGUF_TYPE_BOOL: *ptr += 1; break;
-        case GGUF_TYPE_UINT16: case GGUF_TYPE_INT16: *ptr += 2; break;
-        case GGUF_TYPE_UINT32: case GGUF_TYPE_INT32: case GGUF_TYPE_FLOAT32: *ptr += 4; break;
-        case GGUF_TYPE_UINT64: case GGUF_TYPE_INT64: case GGUF_TYPE_FLOAT64: *ptr += 8; break;
-        case GGUF_TYPE_STRING: {
-            uint64_t len = *(const uint64_t *)(*ptr);
-            *ptr += 8 + len;
-            break;
-        }
-        case GGUF_TYPE_ARRAY: {
-            uint32_t arr_type = *(const uint32_t *)(*ptr); *ptr += 4;
-            uint64_t arr_len = *(const uint64_t *)(*ptr); *ptr += 8;
-            for (uint64_t i = 0; i < arr_len; i++) {
-                skip_gguf_value(ptr, arr_type);
-            }
-            break;
-        }
+static void skip_val(const char **p, uint32_t t) {
+    static const int sizes[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
+    if (t <= 7 || (t >= 10 && t <= 12)) { *p += sizes[t]; return; }
+    if (t == 8) { uint64_t l = *(uint64_t*)*p; *p += 8 + l; return; }
+    if (t == 9) {
+        uint32_t at = *(uint32_t*)*p; *p += 4;
+        uint64_t n = *(uint64_t*)*p; *p += 8;
+        for (uint64_t i = 0; i < n; i++) skip_val(p, at);
     }
+}
+
+static int is_expert_tensor(const char *name) {
+    return strstr(name, "_exps.") != NULL;
 }
 
 static GGUFFile *gguf_open(const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) { perror("open"); return NULL; }
+    struct stat st; fstat(fd, &st);
 
-    struct stat st;
-    fstat(fd, &st);
-
-    void *base = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (base == MAP_FAILED) { perror("mmap"); close(fd); return NULL; }
-
-    // Advise the OS about our access pattern
-    madvise(base, st.st_size, MADV_RANDOM);
+    // Read entire header into memory (< 12 MB typically)
+    // We'll parse it, then free it. Only tensor data stays.
+    size_t hdr_alloc = 16 * 1024 * 1024; // 16 MB should cover any header
+    if ((uint64_t)hdr_alloc > (uint64_t)st.st_size) hdr_alloc = st.st_size;
+    char *hdr_buf = malloc(hdr_alloc);
+    pread(fd, hdr_buf, hdr_alloc, 0);
 
     GGUFFile *gf = calloc(1, sizeof(GGUFFile));
     gf->fd = fd;
-    gf->mmap_base = base;
-    gf->mmap_size = st.st_size;
 
-    const char *ptr = (const char *)base;
+    const char *p = hdr_buf;
+    p += 4; // magic
+    p += 4; // version
+    uint64_t tc = *(uint64_t*)p; p += 8;
+    uint64_t kvc = *(uint64_t*)p; p += 8;
 
-    // Magic
-    if (memcmp(ptr, "GGUF", 4) != 0) {
-        fprintf(stderr, "Not a GGUF file\n");
-        munmap(base, st.st_size); close(fd); free(gf);
-        return NULL;
-    }
-    ptr += 4;
+    // Parse metadata - extract tokens
+    for (uint64_t i = 0; i < kvc; i++) {
+        uint64_t kl = *(uint64_t*)p; p += 8;
+        const char *key = p; p += kl;
+        uint32_t vt = *(uint32_t*)p; p += 4;
 
-    uint32_t version = *(const uint32_t *)ptr; ptr += 4;
-    uint64_t tensor_count = *(const uint64_t *)ptr; ptr += 8;
-    uint64_t kv_count = *(const uint64_t *)ptr; ptr += 8;
-
-    printf("GGUF v%u: %llu tensors, %llu kv pairs\n", version, tensor_count, kv_count);
-
-    // Parse metadata (extract token table)
-    gf->tokens = NULL;
-    gf->n_tokens = 0;
-
-    for (uint64_t i = 0; i < kv_count; i++) {
-        uint64_t key_len = *(const uint64_t *)ptr; ptr += 8;
-        const char *key = ptr; ptr += key_len;
-        uint32_t vtype = *(const uint32_t *)ptr; ptr += 4;
-
-        // Check for token table
-        if (key_len == 21 && memcmp(key, "tokenizer.ggml.tokens", 21) == 0 && vtype == GGUF_TYPE_ARRAY) {
-            uint32_t arr_type = *(const uint32_t *)ptr; ptr += 4;
-            uint64_t arr_len = *(const uint64_t *)ptr; ptr += 8;
-            gf->n_tokens = (uint32_t)arr_len;
-            gf->tokens = malloc(arr_len * sizeof(char *));
-            for (uint64_t j = 0; j < arr_len; j++) {
-                uint64_t slen = *(const uint64_t *)ptr; ptr += 8;
-                gf->tokens[j] = malloc(slen + 1);
-                memcpy(gf->tokens[j], ptr, slen);
-                gf->tokens[j][slen] = '\0';
-                ptr += slen;
+        if (kl == 21 && memcmp(key, "tokenizer.ggml.tokens", 21) == 0 && vt == 9) {
+            uint32_t at = *(uint32_t*)p; p += 4;
+            uint64_t n = *(uint64_t*)p; p += 8;
+            gf->n_tokens = (uint32_t)n;
+            gf->tokens = malloc(n * sizeof(char*));
+            for (uint64_t j = 0; j < n; j++) {
+                uint64_t sl = *(uint64_t*)p; p += 8;
+                gf->tokens[j] = malloc(sl + 1);
+                memcpy(gf->tokens[j], p, sl);
+                gf->tokens[j][sl] = '\0';
+                p += sl;
             }
             continue;
         }
-
-        skip_gguf_value(&ptr, vtype);
+        skip_val(&p, vt);
     }
 
-    printf("Loaded %u tokens\n", gf->n_tokens);
-
-    // Parse tensor info
-    gf->n_tensors = (uint32_t)tensor_count;
-    gf->tensors = calloc(tensor_count, sizeof(TensorInfo));
-
-    for (uint64_t i = 0; i < tensor_count; i++) {
-        uint64_t name_len = *(const uint64_t *)ptr; ptr += 8;
-        size_t copy_len = name_len < 127 ? name_len : 127;
-        memcpy(gf->tensors[i].name, ptr, copy_len);
-        gf->tensors[i].name[copy_len] = '\0';
-        ptr += name_len;
-
-        gf->tensors[i].n_dims = *(const uint32_t *)ptr; ptr += 4;
-        uint64_t n_elements = 1;
+    gf->n_tensors = (uint32_t)tc;
+    gf->tensors = calloc(tc, sizeof(TensorInfo));
+    for (uint64_t i = 0; i < tc; i++) {
+        uint64_t nl = *(uint64_t*)p; p += 8;
+        memcpy(gf->tensors[i].name, p, nl < 127 ? nl : 127);
+        p += nl;
+        gf->tensors[i].n_dims = *(uint32_t*)p; p += 4;
+        uint64_t ne = 1;
         for (uint32_t d = 0; d < gf->tensors[i].n_dims; d++) {
-            gf->tensors[i].dims[d] = *(const uint64_t *)ptr; ptr += 8;
-            n_elements *= gf->tensors[i].dims[d];
+            gf->tensors[i].dims[d] = *(uint64_t*)p; p += 8;
+            ne *= gf->tensors[i].dims[d];
         }
-        gf->tensors[i].type = *(const uint32_t *)ptr; ptr += 4;
-        gf->tensors[i].offset = *(const uint64_t *)ptr; ptr += 8;
-        gf->tensors[i].data_size = ggml_type_size(gf->tensors[i].type, n_elements);
+        gf->tensors[i].type = *(uint32_t*)p; p += 4;
+        gf->tensors[i].offset = *(uint64_t*)p; p += 8;
+        gf->tensors[i].data_size = type_size(gf->tensors[i].type, ne);
     }
 
-    // Tensor data starts after header, aligned to 32 bytes
-    uint64_t header_size = (uint64_t)(ptr - (const char *)base);
-    uint64_t alignment = 32;
-    uint64_t tensor_data_offset = (header_size + alignment - 1) & ~(alignment - 1);
-    gf->tensor_data_base = (const char *)base + tensor_data_offset;
+    uint64_t hdr_end = (uint64_t)(p - hdr_buf);
+    gf->tensor_data_offset = (hdr_end + 31) & ~31ULL;
+    free(hdr_buf);
 
-    printf("Tensor data starts at offset %llu\n", tensor_data_offset);
+    printf("GGUF: %u tensors, %u tokens, data@%llu\n",
+           gf->n_tensors, gf->n_tokens, gf->tensor_data_offset);
+
+    // Selectively load ONLY non-expert tensors into memory via pread()
+    // Expert tensors (ffn_*_exps) are NOT loaded - streamed on demand
+    gf->tensor_bufs = calloc(tc, sizeof(void*));
+    uint64_t resident_bytes = 0;
+    uint64_t expert_bytes = 0;
+
+    for (uint32_t i = 0; i < tc; i++) {
+        if (is_expert_tensor(gf->tensors[i].name)) {
+            // Expert tensor - skip, will use pread() on demand
+            gf->tensor_bufs[i] = NULL;
+            expert_bytes += gf->tensors[i].data_size;
+        } else {
+            // Non-expert tensor - load into memory
+            gf->tensor_bufs[i] = malloc(gf->tensors[i].data_size);
+            uint64_t file_off = gf->tensor_data_offset + gf->tensors[i].offset;
+            ssize_t rd = pread(fd, gf->tensor_bufs[i], gf->tensors[i].data_size, file_off);
+            if (rd < 0) { perror("pread non-expert"); }
+            resident_bytes += gf->tensors[i].data_size;
+        }
+    }
+
+    printf("Resident (non-expert): %.1f MB\n", resident_bytes / (1024.0 * 1024.0));
+    printf("On-SSD (expert): %.1f MB (streamed via pread)\n", expert_bytes / (1024.0 * 1024.0));
+
+    // Pre-allocate aligned expert weight buffers for streaming
+    // gate/up per expert: type_size(Q4_K, HIDDEN_DIM * EXPERT_FFN_DIM)
+    uint64_t gate_up_sz = type_size(12, (uint64_t)HIDDEN_DIM * EXPERT_FFN_DIM);
+    uint64_t down_sz = type_size(13, (uint64_t)EXPERT_FFN_DIM * HIDDEN_DIM);
+    posix_memalign(&gf->expert_gate_buf, 4096, gate_up_sz);
+    posix_memalign(&gf->expert_up_buf, 4096, gate_up_sz);
+    posix_memalign(&gf->expert_down_buf, 4096, down_sz);
+    printf("Expert buffers: 3 x %.0f KB = %.1f MB\n",
+           gate_up_sz / 1024.0, (2 * gate_up_sz + down_sz) / (1024.0 * 1024.0));
 
     return gf;
 }
 
-static const TensorInfo *gguf_find_tensor(const GGUFFile *gf, const char *name) {
-    for (uint32_t i = 0; i < gf->n_tensors; i++) {
-        if (strcmp(gf->tensors[i].name, name) == 0) {
-            return &gf->tensors[i];
-        }
-    }
+static const TensorInfo *tfind(const GGUFFile *gf, const char *name) {
+    for (uint32_t i = 0; i < gf->n_tensors; i++)
+        if (strcmp(gf->tensors[i].name, name) == 0) return &gf->tensors[i];
+    fprintf(stderr, "Tensor not found: %s\n", name);
     return NULL;
 }
 
-static const void *gguf_tensor_data(const GGUFFile *gf, const TensorInfo *ti) {
-    return gf->tensor_data_base + ti->offset;
+// Get pointer to non-expert tensor data (resident in memory)
+static const void *tdata(const GGUFFile *gf, const TensorInfo *t) {
+    uint32_t idx = (uint32_t)(t - gf->tensors);
+    if (!gf->tensor_bufs[idx]) {
+        fprintf(stderr, "BUG: tdata() called on expert tensor '%s' - use pread_expert()\n", t->name);
+        return NULL;
+    }
+    return gf->tensor_bufs[idx];
 }
 
-// Get pointer to a specific expert slice within a 3D expert tensor
-// Expert weights are [inner_dim, ffn_dim, num_experts] stored contiguously
-static const void *gguf_expert_data(const GGUFFile *gf, const TensorInfo *ti, uint32_t expert_idx) {
-    // dims[0] = inner (e.g., 2048), dims[1] = ffn (e.g., 512), dims[2] = num_experts
-    uint64_t n_elements_per_expert = ti->dims[0] * ti->dims[1];
-    uint64_t bytes_per_expert = ggml_type_size(ti->type, n_elements_per_expert);
-    return gf->tensor_data_base + ti->offset + expert_idx * bytes_per_expert;
-}
-
-// ============================================================================
-// Metal Context
-// ============================================================================
-
-typedef struct {
-    id<MTLDevice> device;
-    id<MTLCommandQueue> queue;
-    id<MTLLibrary> library;
-
-    // Pipeline states
-    id<MTLComputePipelineState> ps_matvec_q8_0;
-    id<MTLComputePipelineState> ps_matvec_q4_k;
-    id<MTLComputePipelineState> ps_matvec_q5_k;
-    id<MTLComputePipelineState> ps_matvec_q6_k;
-    id<MTLComputePipelineState> ps_matvec_f32;
-    id<MTLComputePipelineState> ps_rms_norm;
-    id<MTLComputePipelineState> ps_l2_norm;
-    id<MTLComputePipelineState> ps_silu;
-    id<MTLComputePipelineState> ps_elem_mul;
-    id<MTLComputePipelineState> ps_elem_mul_add;
-    id<MTLComputePipelineState> ps_scaled_add;
-    id<MTLComputePipelineState> ps_vec_add;
-    id<MTLComputePipelineState> ps_softmax;
-    id<MTLComputePipelineState> ps_rope;
-    id<MTLComputePipelineState> ps_attn_score;
-    id<MTLComputePipelineState> ps_attn_value;
-    id<MTLComputePipelineState> ps_top_k;
-    id<MTLComputePipelineState> ps_sigmoid;
-    id<MTLComputePipelineState> ps_conv1d_step;
-    id<MTLComputePipelineState> ps_deltanet_step;
-    id<MTLComputePipelineState> ps_copy;
-    id<MTLComputePipelineState> ps_embed_q8_0;
-    id<MTLComputePipelineState> ps_add_bias;
-
-    // Scratch buffers
-    id<MTLBuffer> buf_hidden;       // [HIDDEN_DIM] working hidden state
-    id<MTLBuffer> buf_hidden2;      // [HIDDEN_DIM] second hidden state
-    id<MTLBuffer> buf_residual;     // [HIDDEN_DIM] residual connection
-    id<MTLBuffer> buf_norm_out;     // [HIDDEN_DIM] norm output
-
-    // DeltaNet buffers
-    id<MTLBuffer> buf_dn_qkv;      // [DN_QKV_DIM] = 8192
-    id<MTLBuffer> buf_dn_gate;     // [DN_GATE_DIM] = 4096
-    id<MTLBuffer> buf_dn_q;        // [DN_NUM_K_HEADS * DN_K_DIM]
-    id<MTLBuffer> buf_dn_k;        // [DN_NUM_K_HEADS * DN_K_DIM]
-    id<MTLBuffer> buf_dn_v;        // [DN_NUM_V_HEADS * DN_V_DIM]
-    id<MTLBuffer> buf_dn_output;   // [DN_NUM_V_HEADS * DN_V_DIM]
-    id<MTLBuffer> buf_dn_decay;    // [DN_NUM_V_HEADS]
-    id<MTLBuffer> buf_dn_beta;     // [DN_NUM_V_HEADS]
-    id<MTLBuffer> buf_dn_alpha;    // [DN_NUM_V_HEADS]
-    id<MTLBuffer> buf_dn_state[NUM_LAYERS];     // [DN_NUM_V_HEADS * DN_K_DIM * DN_V_DIM] per layer
-    id<MTLBuffer> buf_dn_conv_state[NUM_LAYERS]; // [DN_QKV_DIM * DN_CONV_KERNEL] per layer
-
-    // Full attention buffers
-    id<MTLBuffer> buf_attn_q;      // [NUM_Q_HEADS * HEAD_DIM_ATTN]
-    id<MTLBuffer> buf_attn_gate;   // [NUM_Q_HEADS * HEAD_DIM_ATTN]
-    id<MTLBuffer> buf_attn_k;      // [NUM_KV_HEADS * HEAD_DIM_ATTN]
-    id<MTLBuffer> buf_attn_v;      // [NUM_KV_HEADS * HEAD_DIM_ATTN]
-    id<MTLBuffer> buf_attn_out;    // [NUM_Q_HEADS * HEAD_DIM_ATTN]
-    id<MTLBuffer> buf_attn_scores; // [MAX_SEQ_LEN]
-    id<MTLBuffer> buf_kv_k[NUM_LAYERS]; // KV cache: K [MAX_SEQ_LEN, NUM_KV_HEADS * HEAD_DIM_ATTN]
-    id<MTLBuffer> buf_kv_v[NUM_LAYERS]; // KV cache: V [MAX_SEQ_LEN, NUM_KV_HEADS * HEAD_DIM_ATTN]
-
-    // MoE buffers
-    id<MTLBuffer> buf_router_logits; // [NUM_EXPERTS]
-    id<MTLBuffer> buf_expert_idx;    // [TOP_K_EXPERTS]
-    id<MTLBuffer> buf_expert_weights;// [TOP_K_EXPERTS]
-    id<MTLBuffer> buf_expert_gate;   // [EXPERT_FFN_DIM]
-    id<MTLBuffer> buf_expert_up;     // [EXPERT_FFN_DIM]
-    id<MTLBuffer> buf_expert_down;   // [HIDDEN_DIM]
-    id<MTLBuffer> buf_moe_out;       // [HIDDEN_DIM]
-    id<MTLBuffer> buf_shared_gate;   // [SHARED_FFN_DIM]
-    id<MTLBuffer> buf_shared_up;     // [SHARED_FFN_DIM]
-
-    // Output
-    id<MTLBuffer> buf_logits;        // [VOCAB_SIZE]
-} MetalCtx;
-
-static id<MTLComputePipelineState> make_pipeline(MetalCtx *ctx, const char *name) {
-    NSString *nsName = [NSString stringWithUTF8String:name];
-    NSError *error = nil;
-    id<MTLFunction> fn = [ctx->library newFunctionWithName:nsName];
-    if (!fn) {
-        fprintf(stderr, "Metal function not found: %s\n", name);
-        exit(1);
-    }
-    id<MTLComputePipelineState> ps = [ctx->device newComputePipelineStateWithFunction:fn error:&error];
-    if (!ps) {
-        fprintf(stderr, "Pipeline error for %s: %s\n", name, error.localizedDescription.UTF8String);
-        exit(1);
-    }
-    return ps;
-}
-
-static MetalCtx *metal_init(const char *shader_path) {
-    MetalCtx *ctx = calloc(1, sizeof(MetalCtx));
-    ctx->device = MTLCreateSystemDefaultDevice();
-    ctx->queue = [ctx->device newCommandQueue];
-
-    // Load shaders
-    NSString *path = [NSString stringWithUTF8String:shader_path];
-    NSString *source = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-    NSError *error = nil;
-    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-    opts.fastMathEnabled = YES;
-    ctx->library = [ctx->device newLibraryWithSource:source options:opts error:&error];
-    if (!ctx->library) {
-        fprintf(stderr, "Shader compile error: %s\n", error.localizedDescription.UTF8String);
-        exit(1);
-    }
-
-    // Create all pipeline states
-    ctx->ps_matvec_q8_0 = make_pipeline(ctx, "matvec_q8_0");
-    ctx->ps_matvec_q4_k = make_pipeline(ctx, "matvec_q4_k");
-    ctx->ps_matvec_q5_k = make_pipeline(ctx, "matvec_q5_k");
-    ctx->ps_matvec_q6_k = make_pipeline(ctx, "matvec_q6_k");
-    ctx->ps_matvec_f32 = make_pipeline(ctx, "matvec_f32");
-    ctx->ps_rms_norm = make_pipeline(ctx, "rms_norm");
-    ctx->ps_l2_norm = make_pipeline(ctx, "l2_norm_heads");
-    ctx->ps_silu = make_pipeline(ctx, "silu");
-    ctx->ps_elem_mul = make_pipeline(ctx, "elem_mul");
-    ctx->ps_elem_mul_add = make_pipeline(ctx, "elem_mul_add");
-    ctx->ps_scaled_add = make_pipeline(ctx, "scaled_add");
-    ctx->ps_vec_add = make_pipeline(ctx, "vec_add");
-    ctx->ps_softmax = make_pipeline(ctx, "softmax");
-    ctx->ps_rope = make_pipeline(ctx, "rope_apply");
-    ctx->ps_attn_score = make_pipeline(ctx, "attn_score");
-    ctx->ps_attn_value = make_pipeline(ctx, "attn_value");
-    ctx->ps_top_k = make_pipeline(ctx, "top_k_softmax");
-    ctx->ps_sigmoid = make_pipeline(ctx, "sigmoid_kernel");
-    ctx->ps_conv1d_step = make_pipeline(ctx, "conv1d_step");
-    ctx->ps_deltanet_step = make_pipeline(ctx, "deltanet_step");
-    ctx->ps_copy = make_pipeline(ctx, "copy_buffer");
-    ctx->ps_embed_q8_0 = make_pipeline(ctx, "embed_q8_0");
-    ctx->ps_add_bias = make_pipeline(ctx, "add_bias");
-
-    // Allocate buffers
-    MTLResourceOptions opts_shared = MTLResourceStorageModeShared;
-
-    ctx->buf_hidden   = [ctx->device newBufferWithLength:HIDDEN_DIM * 4 options:opts_shared];
-    ctx->buf_hidden2  = [ctx->device newBufferWithLength:HIDDEN_DIM * 4 options:opts_shared];
-    ctx->buf_residual = [ctx->device newBufferWithLength:HIDDEN_DIM * 4 options:opts_shared];
-    ctx->buf_norm_out = [ctx->device newBufferWithLength:HIDDEN_DIM * 4 options:opts_shared];
-
-    // DeltaNet
-    ctx->buf_dn_qkv    = [ctx->device newBufferWithLength:DN_QKV_DIM * 4 options:opts_shared];
-    ctx->buf_dn_gate   = [ctx->device newBufferWithLength:DN_GATE_DIM * 4 options:opts_shared];
-    ctx->buf_dn_q      = [ctx->device newBufferWithLength:DN_NUM_K_HEADS * DN_K_DIM * 4 options:opts_shared];
-    ctx->buf_dn_k      = [ctx->device newBufferWithLength:DN_NUM_K_HEADS * DN_K_DIM * 4 options:opts_shared];
-    ctx->buf_dn_v      = [ctx->device newBufferWithLength:DN_NUM_V_HEADS * DN_V_DIM * 4 options:opts_shared];
-    ctx->buf_dn_output = [ctx->device newBufferWithLength:DN_NUM_V_HEADS * DN_V_DIM * 4 options:opts_shared];
-    ctx->buf_dn_decay  = [ctx->device newBufferWithLength:DN_NUM_V_HEADS * 4 options:opts_shared];
-    ctx->buf_dn_beta   = [ctx->device newBufferWithLength:DN_NUM_V_HEADS * 4 options:opts_shared];
-    ctx->buf_dn_alpha  = [ctx->device newBufferWithLength:DN_NUM_V_HEADS * 4 options:opts_shared];
-
-    for (int i = 0; i < NUM_LAYERS; i++) {
-        // Only DeltaNet layers need state
-        bool is_deltanet = ((i % FULL_ATTN_INTERVAL) != FULL_ATTN_OFFSET);
-        if (is_deltanet) {
-            ctx->buf_dn_state[i] = [ctx->device newBufferWithLength:DN_NUM_V_HEADS * DN_K_DIM * DN_V_DIM * 4 options:opts_shared];
-            memset(ctx->buf_dn_state[i].contents, 0, DN_NUM_V_HEADS * DN_K_DIM * DN_V_DIM * 4);
-            ctx->buf_dn_conv_state[i] = [ctx->device newBufferWithLength:DN_QKV_DIM * DN_CONV_KERNEL * 4 options:opts_shared];
-            memset(ctx->buf_dn_conv_state[i].contents, 0, DN_QKV_DIM * DN_CONV_KERNEL * 4);
-        } else {
-            ctx->buf_dn_state[i] = nil;
-            ctx->buf_dn_conv_state[i] = nil;
-        }
-    }
-
-    // Full attention
-    ctx->buf_attn_q      = [ctx->device newBufferWithLength:NUM_Q_HEADS * HEAD_DIM_ATTN * 4 options:opts_shared];
-    ctx->buf_attn_gate   = [ctx->device newBufferWithLength:NUM_Q_HEADS * HEAD_DIM_ATTN * 4 options:opts_shared];
-    ctx->buf_attn_k      = [ctx->device newBufferWithLength:NUM_KV_HEADS * HEAD_DIM_ATTN * 4 options:opts_shared];
-    ctx->buf_attn_v      = [ctx->device newBufferWithLength:NUM_KV_HEADS * HEAD_DIM_ATTN * 4 options:opts_shared];
-    ctx->buf_attn_out    = [ctx->device newBufferWithLength:NUM_Q_HEADS * HEAD_DIM_ATTN * 4 options:opts_shared];
-    ctx->buf_attn_scores = [ctx->device newBufferWithLength:MAX_SEQ_LEN * 4 options:opts_shared];
-
-    for (int i = 0; i < NUM_LAYERS; i++) {
-        bool is_full_attn = ((i % FULL_ATTN_INTERVAL) == FULL_ATTN_OFFSET);
-        if (is_full_attn) {
-            size_t kv_size = (size_t)MAX_SEQ_LEN * NUM_KV_HEADS * HEAD_DIM_ATTN * 4;
-            ctx->buf_kv_k[i] = [ctx->device newBufferWithLength:kv_size options:opts_shared];
-            ctx->buf_kv_v[i] = [ctx->device newBufferWithLength:kv_size options:opts_shared];
-        } else {
-            ctx->buf_kv_k[i] = nil;
-            ctx->buf_kv_v[i] = nil;
-        }
-    }
-
-    // MoE
-    ctx->buf_router_logits  = [ctx->device newBufferWithLength:NUM_EXPERTS * 4 options:opts_shared];
-    ctx->buf_expert_idx     = [ctx->device newBufferWithLength:TOP_K_EXPERTS * 4 options:opts_shared];
-    ctx->buf_expert_weights = [ctx->device newBufferWithLength:TOP_K_EXPERTS * 4 options:opts_shared];
-    ctx->buf_expert_gate    = [ctx->device newBufferWithLength:EXPERT_FFN_DIM * 4 options:opts_shared];
-    ctx->buf_expert_up      = [ctx->device newBufferWithLength:EXPERT_FFN_DIM * 4 options:opts_shared];
-    ctx->buf_expert_down    = [ctx->device newBufferWithLength:HIDDEN_DIM * 4 options:opts_shared];
-    ctx->buf_moe_out        = [ctx->device newBufferWithLength:HIDDEN_DIM * 4 options:opts_shared];
-    ctx->buf_shared_gate    = [ctx->device newBufferWithLength:SHARED_FFN_DIM * 4 options:opts_shared];
-    ctx->buf_shared_up      = [ctx->device newBufferWithLength:SHARED_FFN_DIM * 4 options:opts_shared];
-
-    // Output
-    ctx->buf_logits = [ctx->device newBufferWithLength:VOCAB_SIZE * 4 options:opts_shared];
-
-    return ctx;
+// Stream a single expert's weights from SSD into the provided buffer via pread()
+static void pread_expert(const GGUFFile *gf, const TensorInfo *t, uint32_t expert_idx, void *buf) {
+    uint64_t per_expert = type_size(t->type, t->dims[0] * t->dims[1]);
+    uint64_t file_off = gf->tensor_data_offset + t->offset + expert_idx * per_expert;
+    ssize_t rd = pread(gf->fd, buf, per_expert, file_off);
+    if (rd < 0) perror("pread expert");
 }
 
 // ============================================================================
-// GPU Dispatch Helpers
+// CPU Dequantization + MatVec
+// y[rows] = A[rows,cols] * x[cols]
 // ============================================================================
 
-static void dispatch_matvec(MetalCtx *ctx, id<MTLComputeCommandEncoder> enc,
-                           id<MTLComputePipelineState> ps,
-                           const void *weight_data, size_t weight_size,
-                           id<MTLBuffer> x_buf, id<MTLBuffer> y_buf,
-                           uint32_t rows, uint32_t cols) {
-    // Create a no-copy buffer wrapping the mmap'd weight data
-    id<MTLBuffer> w_buf = [ctx->device newBufferWithBytesNoCopy:(void *)weight_data
-                                                         length:weight_size
-                                                        options:MTLResourceStorageModeShared
-                                                    deallocator:nil];
-    [enc setComputePipelineState:ps];
-    [enc setBuffer:w_buf offset:0 atIndex:0];
-    [enc setBuffer:x_buf offset:0 atIndex:1];
-    [enc setBuffer:y_buf offset:0 atIndex:2];
-    [enc setBytes:&rows length:4 atIndex:3];
-    [enc setBytes:&cols length:4 atIndex:4];
-    [enc dispatchThreads:MTLSizeMake(rows, 1, 1)
-       threadsPerThreadgroup:MTLSizeMake(MIN(rows, 256), 1, 1)];
-}
-
-static void dispatch_rms_norm(MetalCtx *ctx, id<MTLComputeCommandEncoder> enc,
-                              id<MTLBuffer> x_buf, const void *w_data, size_t w_size,
-                              id<MTLBuffer> y_buf, uint32_t n, float eps) {
-    id<MTLBuffer> w_buf = [ctx->device newBufferWithBytesNoCopy:(void *)w_data
-                                                         length:w_size
-                                                        options:MTLResourceStorageModeShared
-                                                    deallocator:nil];
-    [enc setComputePipelineState:ctx->ps_rms_norm];
-    [enc setBuffer:x_buf offset:0 atIndex:0];
-    [enc setBuffer:w_buf offset:0 atIndex:1];
-    [enc setBuffer:y_buf offset:0 atIndex:2];
-    [enc setBytes:&n length:4 atIndex:3];
-    [enc setBytes:&eps length:4 atIndex:4];
-    [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-}
-
-// ============================================================================
-// Layer Forward Pass
-// ============================================================================
-
-static bool is_full_attention_layer(int layer) {
-    return (layer % FULL_ATTN_INTERVAL) == FULL_ATTN_OFFSET;
-}
-
-// DeltaNet layer forward (token-by-token generation)
-static void forward_deltanet_layer(MetalCtx *ctx, GGUFFile *gf, int layer, uint32_t pos) {
-    char name[128];
-    float eps = 1e-6f;
-
-    // Get tensor pointers
-    snprintf(name, sizeof(name), "blk.%d.attn_norm.weight", layer);
-    const TensorInfo *attn_norm_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.attn_qkv.weight", layer);
-    const TensorInfo *qkv_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.attn_gate.weight", layer);
-    const TensorInfo *gate_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ssm_conv1d.weight", layer);
-    const TensorInfo *conv_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ssm_alpha.weight", layer);
-    const TensorInfo *alpha_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ssm_beta.weight", layer);
-    const TensorInfo *beta_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ssm_a", layer);
-    const TensorInfo *a_log = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ssm_dt.bias", layer);
-    const TensorInfo *dt_bias = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ssm_norm.weight", layer);
-    const TensorInfo *ssm_norm_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ssm_out.weight", layer);
-    const TensorInfo *out_w = gguf_find_tensor(gf, name);
-
-    // --- Command buffer 1: Projections ---
-    id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-
-    // 1. RMS Norm on hidden state
-    dispatch_rms_norm(ctx, enc, ctx->buf_hidden,
-                     gguf_tensor_data(gf, attn_norm_w), attn_norm_w->data_size,
-                     ctx->buf_norm_out, HIDDEN_DIM, eps);
-
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-
-    // 2. Project to QKV: [HIDDEN_DIM] -> [DN_QKV_DIM]
-    cmd = [ctx->queue commandBuffer];
-    enc = [cmd computeCommandEncoder];
-
-    dispatch_matvec(ctx, enc, ctx->ps_matvec_q8_0,
-                   gguf_tensor_data(gf, qkv_w), qkv_w->data_size,
-                   ctx->buf_norm_out, ctx->buf_dn_qkv,
-                   DN_QKV_DIM, HIDDEN_DIM);
-
-    // 3. Project gate Z: [HIDDEN_DIM] -> [DN_GATE_DIM]
-    dispatch_matvec(ctx, enc, ctx->ps_matvec_q8_0,
-                   gguf_tensor_data(gf, gate_w), gate_w->data_size,
-                   ctx->buf_norm_out, ctx->buf_dn_gate,
-                   DN_GATE_DIM, HIDDEN_DIM);
-
-    // 4. Project alpha (decay): [HIDDEN_DIM] -> [32]
-    dispatch_matvec(ctx, enc, ctx->ps_matvec_q8_0,
-                   gguf_tensor_data(gf, alpha_w), alpha_w->data_size,
-                   ctx->buf_norm_out, ctx->buf_dn_alpha,
-                   DN_NUM_V_HEADS, HIDDEN_DIM);
-
-    // 5. Project beta (update): [HIDDEN_DIM] -> [32]
-    dispatch_matvec(ctx, enc, ctx->ps_matvec_q8_0,
-                   gguf_tensor_data(gf, beta_w), beta_w->data_size,
-                   ctx->buf_norm_out, ctx->buf_dn_beta,
-                   DN_NUM_V_HEADS, HIDDEN_DIM);
-
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-
-    // 6. Conv1d step on QKV (updates conv state, applies SiLU)
-    // Conv weight is [4, 8192] in F32 stored as [kernel, channels]
-    // We need it as [channels, kernel] for our shader
-    // For now, do conv on CPU since the reshape is needed
-    {
-        float *qkv = (float *)ctx->buf_dn_qkv.contents;
-        float *conv_state = (float *)ctx->buf_dn_conv_state[layer].contents;
-        const float *cw = (const float *)gguf_tensor_data(gf, conv_w);
-        // conv_w shape: [4, 8192] -> cw[k][ch]
-
-        for (int ch = 0; ch < DN_QKV_DIM; ch++) {
-            // Shift state
-            for (int k = 0; k < DN_CONV_KERNEL - 1; k++) {
-                conv_state[ch * DN_CONV_KERNEL + k] = conv_state[ch * DN_CONV_KERNEL + k + 1];
-            }
-            conv_state[ch * DN_CONV_KERNEL + DN_CONV_KERNEL - 1] = qkv[ch];
-
-            // Conv
-            float sum = 0.0f;
-            for (int k = 0; k < DN_CONV_KERNEL; k++) {
-                sum += conv_state[ch * DN_CONV_KERNEL + k] * cw[k * DN_QKV_DIM + ch];
-            }
-            // SiLU
-            qkv[ch] = sum / (1.0f + expf(-sum));
-        }
-    }
-
-    // 7. Split QKV into Q, K, V
-    {
-        float *qkv = (float *)ctx->buf_dn_qkv.contents;
-        float *q = (float *)ctx->buf_dn_q.contents;
-        float *k = (float *)ctx->buf_dn_k.contents;
-        float *v = (float *)ctx->buf_dn_v.contents;
-        // Q: first 16*128 = 2048
-        memcpy(q, qkv, DN_NUM_K_HEADS * DN_K_DIM * sizeof(float));
-        // K: next 16*128 = 2048
-        memcpy(k, qkv + DN_NUM_K_HEADS * DN_K_DIM, DN_NUM_K_HEADS * DN_K_DIM * sizeof(float));
-        // V: last 32*128 = 4096
-        memcpy(v, qkv + 2 * DN_NUM_K_HEADS * DN_K_DIM, DN_NUM_V_HEADS * DN_V_DIM * sizeof(float));
-    }
-
-    // 8. L2 normalize Q and K
-    cmd = [ctx->queue commandBuffer];
-    enc = [cmd computeCommandEncoder];
-
-    {
-        uint32_t num_heads = DN_NUM_K_HEADS;
-        uint32_t head_dim = DN_K_DIM;
-        float scale = 1.0f / sqrtf((float)DN_K_DIM);
-        [enc setComputePipelineState:ctx->ps_l2_norm];
-        [enc setBuffer:ctx->buf_dn_q offset:0 atIndex:0];
-        [enc setBytes:&num_heads length:4 atIndex:1];
-        [enc setBytes:&head_dim length:4 atIndex:2];
-        [enc setBytes:&scale length:4 atIndex:3];
-        [enc dispatchThreads:MTLSizeMake(num_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(num_heads, 1, 1)];
-    }
-    {
-        uint32_t num_heads = DN_NUM_K_HEADS;
-        uint32_t head_dim = DN_K_DIM;
-        float scale = 1.0f;
-        [enc setComputePipelineState:ctx->ps_l2_norm];
-        [enc setBuffer:ctx->buf_dn_k offset:0 atIndex:0];
-        [enc setBytes:&num_heads length:4 atIndex:1];
-        [enc setBytes:&head_dim length:4 atIndex:2];
-        [enc setBytes:&scale length:4 atIndex:3];
-        [enc dispatchThreads:MTLSizeMake(num_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(num_heads, 1, 1)];
-    }
-
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-
-    // 9. Compute decay and beta on CPU
-    {
-        float *alpha = (float *)ctx->buf_dn_alpha.contents;
-        float *beta = (float *)ctx->buf_dn_beta.contents;
-        float *decay = (float *)ctx->buf_dn_decay.contents;
-        const float *a_log_data = (const float *)gguf_tensor_data(gf, a_log);
-        const float *dt_bias_data = (const float *)gguf_tensor_data(gf, dt_bias);
-
-        for (int h = 0; h < DN_NUM_V_HEADS; h++) {
-            // g = -exp(A_log) * softplus(alpha + dt_bias)
-            float a_val = -expf(a_log_data[h]);
-            float sp_input = alpha[h] + dt_bias_data[h];
-            float sp = sp_input > 20.0f ? sp_input : logf(1.0f + expf(sp_input)); // softplus
-            decay[h] = a_val * sp;
-            // beta = sigmoid(beta_proj)
-            beta[h] = 1.0f / (1.0f + expf(-beta[h]));
-        }
-    }
-
-    // 10. DeltaNet state update + output (on GPU)
-    cmd = [ctx->queue commandBuffer];
-    enc = [cmd computeCommandEncoder];
-
-    {
-        uint32_t nv = DN_NUM_V_HEADS, nk = DN_NUM_K_HEADS;
-        uint32_t kd = DN_K_DIM, vd = DN_V_DIM;
-        [enc setComputePipelineState:ctx->ps_deltanet_step];
-        [enc setBuffer:ctx->buf_dn_state[layer] offset:0 atIndex:0];
-        [enc setBuffer:ctx->buf_dn_q offset:0 atIndex:1];
-        [enc setBuffer:ctx->buf_dn_k offset:0 atIndex:2];
-        [enc setBuffer:ctx->buf_dn_v offset:0 atIndex:3];
-        [enc setBuffer:ctx->buf_dn_decay offset:0 atIndex:4];
-        [enc setBuffer:ctx->buf_dn_beta offset:0 atIndex:5];
-        [enc setBuffer:ctx->buf_dn_output offset:0 atIndex:6];
-        [enc setBytes:&nv length:4 atIndex:7];
-        [enc setBytes:&nk length:4 atIndex:8];
-        [enc setBytes:&kd length:4 atIndex:9];
-        [enc setBytes:&vd length:4 atIndex:10];
-        [enc dispatchThreads:MTLSizeMake(nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(nv, 1, 1)];
-    }
-
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-
-    // 11. Gated output: output = rms_norm(dn_output) * silu(gate)
-    // RMS norm with ssm_norm weight (dim=128, per v_dim)
-    // For simplicity, do per-head RMS norm on CPU for now
-    {
-        float *dn_out = (float *)ctx->buf_dn_output.contents;
-        float *gate = (float *)ctx->buf_dn_gate.contents;
-        const float *norm_w = (const float *)gguf_tensor_data(gf, ssm_norm_w);
-
-        for (int h = 0; h < DN_NUM_V_HEADS; h++) {
-            float *out_h = dn_out + h * DN_V_DIM;
-            // RMS norm
-            float sum_sq = 0.0f;
-            for (int i = 0; i < DN_V_DIM; i++) sum_sq += out_h[i] * out_h[i];
-            float rms = 1.0f / sqrtf(sum_sq / DN_V_DIM + eps);
-            for (int i = 0; i < DN_V_DIM; i++) {
-                out_h[i] = out_h[i] * rms * norm_w[i];
-            }
-            // SiLU gate and multiply
-            float *gate_h = gate + h * DN_V_DIM;
-            for (int i = 0; i < DN_V_DIM; i++) {
-                float g = gate_h[i];
-                float silu_g = g / (1.0f + expf(-g));
-                out_h[i] *= silu_g;
-            }
-        }
-    }
-
-    // 12. Output projection: [DN_GATE_DIM] -> [HIDDEN_DIM]
-    cmd = [ctx->queue commandBuffer];
-    enc = [cmd computeCommandEncoder];
-
-    dispatch_matvec(ctx, enc, ctx->ps_matvec_q8_0,
-                   gguf_tensor_data(gf, out_w), out_w->data_size,
-                   ctx->buf_dn_output, ctx->buf_hidden2,
-                   HIDDEN_DIM, DN_GATE_DIM);
-
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-
-    // 13. Residual connection: hidden = hidden + dn_output
-    {
-        float *hidden = (float *)ctx->buf_hidden.contents;
-        float *out = (float *)ctx->buf_hidden2.contents;
-        for (int i = 0; i < HIDDEN_DIM; i++) hidden[i] += out[i];
-    }
-}
-
-// Full attention layer forward
-static void forward_full_attention_layer(MetalCtx *ctx, GGUFFile *gf, int layer, uint32_t pos) {
-    char name[128];
-    float eps = 1e-6f;
-
-    // Get tensors
-    snprintf(name, sizeof(name), "blk.%d.attn_norm.weight", layer);
-    const TensorInfo *norm_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.attn_q.weight", layer);
-    const TensorInfo *q_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.attn_k.weight", layer);
-    const TensorInfo *k_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.attn_v.weight", layer);
-    const TensorInfo *v_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.attn_output.weight", layer);
-    const TensorInfo *out_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.attn_q_norm.weight", layer);
-    const TensorInfo *q_norm_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.attn_k_norm.weight", layer);
-    const TensorInfo *k_norm_w = gguf_find_tensor(gf, name);
-
-    // 1. RMS Norm
-    id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-    dispatch_rms_norm(ctx, enc, ctx->buf_hidden,
-                     gguf_tensor_data(gf, norm_w), norm_w->data_size,
-                     ctx->buf_norm_out, HIDDEN_DIM, eps);
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-
-    // 2. Q projection: [HIDDEN_DIM] -> [8192] (doubled: 16 heads * 256 * 2)
-    // Split into Q [4096] and gate [4096]
-    cmd = [ctx->queue commandBuffer];
-    enc = [cmd computeCommandEncoder];
-
-    // Q proj produces 8192 dims, we use a temp buffer
-    id<MTLBuffer> q_full = [ctx->device newBufferWithLength:8192 * 4 options:MTLResourceStorageModeShared];
-    dispatch_matvec(ctx, enc, ctx->ps_matvec_q8_0,
-                   gguf_tensor_data(gf, q_w), q_w->data_size,
-                   ctx->buf_norm_out, q_full,
-                   8192, HIDDEN_DIM);
-
-    // K, V projections
-    dispatch_matvec(ctx, enc, ctx->ps_matvec_q8_0,
-                   gguf_tensor_data(gf, k_w), k_w->data_size,
-                   ctx->buf_norm_out, ctx->buf_attn_k,
-                   NUM_KV_HEADS * HEAD_DIM_ATTN, HIDDEN_DIM);
-
-    dispatch_matvec(ctx, enc, ctx->ps_matvec_q8_0,
-                   gguf_tensor_data(gf, v_w), v_w->data_size,
-                   ctx->buf_norm_out, ctx->buf_attn_v,
-                   NUM_KV_HEADS * HEAD_DIM_ATTN, HIDDEN_DIM);
-
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-
-    // Split Q into queries and gate
-    {
-        float *q_data = (float *)q_full.contents;
-        float *q_out = (float *)ctx->buf_attn_q.contents;
-        float *gate_out = (float *)ctx->buf_attn_gate.contents;
-        // Q proj output is [16, 512] (16 heads, 512 = 256 q + 256 gate)
-        for (int h = 0; h < NUM_Q_HEADS; h++) {
-            memcpy(q_out + h * HEAD_DIM_ATTN, q_data + h * HEAD_DIM_ATTN * 2, HEAD_DIM_ATTN * 4);
-            memcpy(gate_out + h * HEAD_DIM_ATTN, q_data + h * HEAD_DIM_ATTN * 2 + HEAD_DIM_ATTN, HEAD_DIM_ATTN * 4);
-        }
-    }
-
-    // 3. RMS Norm on Q and K (per head)
-    {
-        float *q = (float *)ctx->buf_attn_q.contents;
-        float *k = (float *)ctx->buf_attn_k.contents;
-        const float *qnw = (const float *)gguf_tensor_data(gf, q_norm_w);
-        const float *knw = (const float *)gguf_tensor_data(gf, k_norm_w);
-
-        for (int h = 0; h < NUM_Q_HEADS; h++) {
-            float *qh = q + h * HEAD_DIM_ATTN;
-            float sum_sq = 0;
-            for (int i = 0; i < HEAD_DIM_ATTN; i++) sum_sq += qh[i] * qh[i];
-            float rms = 1.0f / sqrtf(sum_sq / HEAD_DIM_ATTN + eps);
-            for (int i = 0; i < HEAD_DIM_ATTN; i++) qh[i] = qh[i] * rms * qnw[i];
-        }
-        for (int h = 0; h < NUM_KV_HEADS; h++) {
-            float *kh = k + h * HEAD_DIM_ATTN;
-            float sum_sq = 0;
-            for (int i = 0; i < HEAD_DIM_ATTN; i++) sum_sq += kh[i] * kh[i];
-            float rms = 1.0f / sqrtf(sum_sq / HEAD_DIM_ATTN + eps);
-            for (int i = 0; i < HEAD_DIM_ATTN; i++) kh[i] = kh[i] * rms * knw[i];
-        }
-    }
-
-    // 4. RoPE (partial: first 64 of 256 dims)
-    {
-        float *q = (float *)ctx->buf_attn_q.contents;
-        float *k = (float *)ctx->buf_attn_k.contents;
-
-        for (int h = 0; h < NUM_Q_HEADS; h++) {
-            float *head = q + h * HEAD_DIM_ATTN;
-            for (int i = 0; i < ROPE_DIM / 2; i++) {
-                float freq = 1.0f / powf(ROPE_THETA, (float)(2 * i) / (float)ROPE_DIM);
-                float angle = (float)pos * freq;
-                float cos_a = cosf(angle);
-                float sin_a = sinf(angle);
-                float v0 = head[i];
-                float v1 = head[i + ROPE_DIM / 2];
-                head[i] = v0 * cos_a - v1 * sin_a;
-                head[i + ROPE_DIM / 2] = v0 * sin_a + v1 * cos_a;
-            }
-        }
-        for (int h = 0; h < NUM_KV_HEADS; h++) {
-            float *head = k + h * HEAD_DIM_ATTN;
-            for (int i = 0; i < ROPE_DIM / 2; i++) {
-                float freq = 1.0f / powf(ROPE_THETA, (float)(2 * i) / (float)ROPE_DIM);
-                float angle = (float)pos * freq;
-                float cos_a = cosf(angle);
-                float sin_a = sinf(angle);
-                float v0 = head[i];
-                float v1 = head[i + ROPE_DIM / 2];
-                head[i] = v0 * cos_a - v1 * sin_a;
-                head[i + ROPE_DIM / 2] = v0 * sin_a + v1 * cos_a;
-            }
-        }
-    }
-
-    // 5. Store K, V into KV cache at position
-    {
-        float *k = (float *)ctx->buf_attn_k.contents;
-        float *v = (float *)ctx->buf_attn_v.contents;
-        uint32_t kv_dim = NUM_KV_HEADS * HEAD_DIM_ATTN;
-        float *k_cache = (float *)ctx->buf_kv_k[layer].contents;
-        float *v_cache = (float *)ctx->buf_kv_v[layer].contents;
-        memcpy(k_cache + pos * kv_dim, k, kv_dim * sizeof(float));
-        memcpy(v_cache + pos * kv_dim, v, kv_dim * sizeof(float));
-    }
-
-    // 6. Attention: Q @ K^T, softmax, @ V (per head, with GQA)
-    {
-        float *q = (float *)ctx->buf_attn_q.contents;
-        float *attn_out = (float *)ctx->buf_attn_out.contents;
-        float *k_cache = (float *)ctx->buf_kv_k[layer].contents;
-        float *v_cache = (float *)ctx->buf_kv_v[layer].contents;
-        uint32_t kv_dim = NUM_KV_HEADS * HEAD_DIM_ATTN;
-        uint32_t seq_len = pos + 1;
-        float scale = 1.0f / sqrtf((float)HEAD_DIM_ATTN);
-
-        for (int h = 0; h < NUM_Q_HEADS; h++) {
-            int kv_h = h / (NUM_Q_HEADS / NUM_KV_HEADS); // GQA mapping
-            float *qh = q + h * HEAD_DIM_ATTN;
-            float *scores = (float *)ctx->buf_attn_scores.contents;
-
-            // Compute scores
-            for (uint32_t t = 0; t < seq_len; t++) {
-                float *kh = k_cache + t * kv_dim + kv_h * HEAD_DIM_ATTN;
-                float dot = 0;
-                for (int i = 0; i < HEAD_DIM_ATTN; i++) dot += qh[i] * kh[i];
-                scores[t] = dot * scale;
-            }
-
-            // Softmax
-            float max_s = scores[0];
-            for (uint32_t t = 1; t < seq_len; t++) max_s = fmaxf(max_s, scores[t]);
-            float sum = 0;
-            for (uint32_t t = 0; t < seq_len; t++) { scores[t] = expf(scores[t] - max_s); sum += scores[t]; }
-            for (uint32_t t = 0; t < seq_len; t++) scores[t] /= sum;
-
-            // Weighted values
-            float *out_h = attn_out + h * HEAD_DIM_ATTN;
-            memset(out_h, 0, HEAD_DIM_ATTN * sizeof(float));
-            for (uint32_t t = 0; t < seq_len; t++) {
-                float *vh = v_cache + t * kv_dim + kv_h * HEAD_DIM_ATTN;
-                float s = scores[t];
-                for (int i = 0; i < HEAD_DIM_ATTN; i++) out_h[i] += s * vh[i];
-            }
-        }
-    }
-
-    // 7. Apply output gate: attn_out *= sigmoid(gate)
-    {
-        float *out = (float *)ctx->buf_attn_out.contents;
-        float *gate = (float *)ctx->buf_attn_gate.contents;
-        for (int i = 0; i < NUM_Q_HEADS * HEAD_DIM_ATTN; i++) {
-            float g = 1.0f / (1.0f + expf(-gate[i]));
-            out[i] *= g;
-        }
-    }
-
-    // 8. Output projection: [4096] -> [HIDDEN_DIM]
-    cmd = [ctx->queue commandBuffer];
-    enc = [cmd computeCommandEncoder];
-    dispatch_matvec(ctx, enc, ctx->ps_matvec_q8_0,
-                   gguf_tensor_data(gf, out_w), out_w->data_size,
-                   ctx->buf_attn_out, ctx->buf_hidden2,
-                   HIDDEN_DIM, NUM_Q_HEADS * HEAD_DIM_ATTN);
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-
-    // 9. Residual
-    {
-        float *hidden = (float *)ctx->buf_hidden.contents;
-        float *out = (float *)ctx->buf_hidden2.contents;
-        for (int i = 0; i < HIDDEN_DIM; i++) hidden[i] += out[i];
-    }
-}
-
-// MoE FFN forward
-static void forward_moe(MetalCtx *ctx, GGUFFile *gf, int layer) {
-    char name[128];
-    float eps = 1e-6f;
-
-    // Get tensors
-    snprintf(name, sizeof(name), "blk.%d.post_attention_norm.weight", layer);
-    const TensorInfo *norm_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ffn_gate_inp.weight", layer);
-    const TensorInfo *router_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ffn_gate_exps.weight", layer);
-    const TensorInfo *gate_exps = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ffn_up_exps.weight", layer);
-    const TensorInfo *up_exps = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ffn_down_exps.weight", layer);
-    const TensorInfo *down_exps = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ffn_gate_shexp.weight", layer);
-    const TensorInfo *shared_gate_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ffn_up_shexp.weight", layer);
-    const TensorInfo *shared_up_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ffn_down_shexp.weight", layer);
-    const TensorInfo *shared_down_w = gguf_find_tensor(gf, name);
-
-    snprintf(name, sizeof(name), "blk.%d.ffn_gate_inp_shexp.weight", layer);
-    const TensorInfo *shared_gate_inp = gguf_find_tensor(gf, name);
-
-    // 1. Post-attention norm
-    id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-    dispatch_rms_norm(ctx, enc, ctx->buf_hidden,
-                     gguf_tensor_data(gf, norm_w), norm_w->data_size,
-                     ctx->buf_norm_out, HIDDEN_DIM, eps);
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-
-    // 2. Router: [HIDDEN_DIM] -> [NUM_EXPERTS] softmax -> top-K
-    cmd = [ctx->queue commandBuffer];
-    enc = [cmd computeCommandEncoder];
-    dispatch_matvec(ctx, enc, ctx->ps_matvec_f32,
-                   gguf_tensor_data(gf, router_w), router_w->data_size,
-                   ctx->buf_norm_out, ctx->buf_router_logits,
-                   NUM_EXPERTS, HIDDEN_DIM);
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-
-    // Top-K selection on CPU (small array, fast)
-    {
-        float *logits = (float *)ctx->buf_router_logits.contents;
-        uint32_t *indices = (uint32_t *)ctx->buf_expert_idx.contents;
-        float *weights = (float *)ctx->buf_expert_weights.contents;
-
-        // Softmax first
-        float max_l = logits[0];
-        for (int i = 1; i < NUM_EXPERTS; i++) max_l = fmaxf(max_l, logits[i]);
+static void dequant_matvec_q8_0(const void *A, const float *x, float *y,
+                                 uint32_t rows, uint32_t cols) {
+    uint32_t bpr = cols / 32;
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint8_t *row = (const uint8_t *)A + (uint64_t)r * bpr * 34;
         float sum = 0;
-        for (int i = 0; i < NUM_EXPERTS; i++) { logits[i] = expf(logits[i] - max_l); sum += logits[i]; }
-        for (int i = 0; i < NUM_EXPERTS; i++) logits[i] /= sum;
-
-        // Top-K
-        for (int k = 0; k < TOP_K_EXPERTS; k++) {
-            float best = -1;
-            uint32_t best_idx = 0;
-            for (int j = 0; j < NUM_EXPERTS; j++) {
-                bool already = false;
-                for (int p = 0; p < k; p++) if (indices[p] == (uint32_t)j) { already = true; break; }
-                if (!already && logits[j] > best) { best = logits[j]; best_idx = j; }
-            }
-            indices[k] = best_idx;
-            weights[k] = best;
-        }
-
-        // Renormalize weights
-        float w_sum = 0;
-        for (int k = 0; k < TOP_K_EXPERTS; k++) w_sum += weights[k];
-        for (int k = 0; k < TOP_K_EXPERTS; k++) weights[k] /= w_sum;
-    }
-
-    // 3. Zero MoE output
-    memset(ctx->buf_moe_out.contents, 0, HIDDEN_DIM * sizeof(float));
-
-    // 4. Process each selected expert
-    uint32_t *expert_indices = (uint32_t *)ctx->buf_expert_idx.contents;
-    float *expert_weights = (float *)ctx->buf_expert_weights.contents;
-
-    for (int k = 0; k < TOP_K_EXPERTS; k++) {
-        uint32_t expert_id = expert_indices[k];
-        float weight = expert_weights[k];
-
-        // Get expert weight data via mmap (OS handles SSD streaming)
-        const void *gate_data = gguf_expert_data(gf, gate_exps, expert_id);
-        const void *up_data = gguf_expert_data(gf, up_exps, expert_id);
-        const void *down_data = gguf_expert_data(gf, down_exps, expert_id);
-
-        uint64_t gate_up_size = ggml_type_size(gate_exps->type,
-            gate_exps->dims[0] * gate_exps->dims[1]);
-        uint64_t down_size = ggml_type_size(down_exps->type,
-            down_exps->dims[0] * down_exps->dims[1]);
-
-        // Gate: [HIDDEN_DIM] -> [EXPERT_FFN_DIM] (Q4_K)
-        cmd = [ctx->queue commandBuffer];
-        enc = [cmd computeCommandEncoder];
-
-        dispatch_matvec(ctx, enc, ctx->ps_matvec_q4_k,
-                       gate_data, gate_up_size,
-                       ctx->buf_norm_out, ctx->buf_expert_gate,
-                       EXPERT_FFN_DIM, HIDDEN_DIM);
-
-        // Up: [HIDDEN_DIM] -> [EXPERT_FFN_DIM] (Q4_K)
-        dispatch_matvec(ctx, enc, ctx->ps_matvec_q4_k,
-                       up_data, gate_up_size,
-                       ctx->buf_norm_out, ctx->buf_expert_up,
-                       EXPERT_FFN_DIM, HIDDEN_DIM);
-
-        [enc endEncoding];
-        [cmd commit];
-        [cmd waitUntilCompleted];
-
-        // SiLU(gate) * up on CPU
-        {
-            float *gate = (float *)ctx->buf_expert_gate.contents;
-            float *up = (float *)ctx->buf_expert_up.contents;
-            for (int i = 0; i < EXPERT_FFN_DIM; i++) {
-                float g = gate[i];
-                gate[i] = (g / (1.0f + expf(-g))) * up[i];
+        for (uint32_t b = 0; b < bpr; b++) {
+            const uint8_t *blk = row + b * 34;
+            float d = *(const __fp16 *)blk;
+            const int8_t *qs = (const int8_t *)(blk + 2);
+            uint32_t base = b * 32;
+            for (int j = 0; j < 32; j++) {
+                sum += d * (float)qs[j] * x[base + j];
             }
         }
-
-        // Down: [EXPERT_FFN_DIM] -> [HIDDEN_DIM] (Q5_K)
-        cmd = [ctx->queue commandBuffer];
-        enc = [cmd computeCommandEncoder];
-
-        dispatch_matvec(ctx, enc, ctx->ps_matvec_q5_k,
-                       down_data, down_size,
-                       ctx->buf_expert_gate, ctx->buf_expert_down,
-                       HIDDEN_DIM, EXPERT_FFN_DIM);
-
-        [enc endEncoding];
-        [cmd commit];
-        [cmd waitUntilCompleted];
-
-        // Accumulate: moe_out += weight * expert_down
-        {
-            float *moe_out = (float *)ctx->buf_moe_out.contents;
-            float *expert_out = (float *)ctx->buf_expert_down.contents;
-            for (int i = 0; i < HIDDEN_DIM; i++) {
-                moe_out[i] += weight * expert_out[i];
-            }
-        }
-    }
-
-    // 5. Shared expert
-    cmd = [ctx->queue commandBuffer];
-    enc = [cmd computeCommandEncoder];
-
-    dispatch_matvec(ctx, enc, ctx->ps_matvec_q8_0,
-                   gguf_tensor_data(gf, shared_gate_w), shared_gate_w->data_size,
-                   ctx->buf_norm_out, ctx->buf_shared_gate,
-                   SHARED_FFN_DIM, HIDDEN_DIM);
-
-    dispatch_matvec(ctx, enc, ctx->ps_matvec_q8_0,
-                   gguf_tensor_data(gf, shared_up_w), shared_up_w->data_size,
-                   ctx->buf_norm_out, ctx->buf_shared_up,
-                   SHARED_FFN_DIM, HIDDEN_DIM);
-
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-
-    // Shared expert: SiLU(gate) * up
-    {
-        float *gate = (float *)ctx->buf_shared_gate.contents;
-        float *up = (float *)ctx->buf_shared_up.contents;
-        for (int i = 0; i < SHARED_FFN_DIM; i++) {
-            float g = gate[i];
-            gate[i] = (g / (1.0f + expf(-g))) * up[i];
-        }
-    }
-
-    // Shared expert down projection
-    cmd = [ctx->queue commandBuffer];
-    enc = [cmd computeCommandEncoder];
-
-    dispatch_matvec(ctx, enc, ctx->ps_matvec_q8_0,
-                   gguf_tensor_data(gf, shared_down_w), shared_down_w->data_size,
-                   ctx->buf_shared_gate, ctx->buf_expert_down,
-                   HIDDEN_DIM, SHARED_FFN_DIM);
-
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-
-    // Shared expert gate (sigmoid)
-    {
-        const float *gate_inp = (const float *)gguf_tensor_data(gf, shared_gate_inp);
-        float *norm = (float *)ctx->buf_norm_out.contents;
-        float dot = 0;
-        for (int i = 0; i < HIDDEN_DIM; i++) dot += gate_inp[i] * norm[i];
-        float sig = 1.0f / (1.0f + expf(-dot));
-
-        float *shared_out = (float *)ctx->buf_expert_down.contents;
-        float *moe_out = (float *)ctx->buf_moe_out.contents;
-        for (int i = 0; i < HIDDEN_DIM; i++) {
-            moe_out[i] += sig * shared_out[i];
-        }
-    }
-
-    // 6. Residual: hidden += moe_out
-    {
-        float *hidden = (float *)ctx->buf_hidden.contents;
-        float *moe_out = (float *)ctx->buf_moe_out.contents;
-        for (int i = 0; i < HIDDEN_DIM; i++) hidden[i] += moe_out[i];
+        y[r] = sum;
     }
 }
 
-// ============================================================================
-// Simple BPE Tokenizer
-// ============================================================================
+// Helper: decode 6-bit scale and min from packed Q4_K/Q5_K scales
+static inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t *sc, uint8_t *m) {
+    if (j < 4) {
+        *sc = q[j] & 63;
+        *m  = q[j + 4] & 63;
+    } else {
+        *sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        *m  = (q[j + 4] >> 4)  | ((q[j]     >> 6) << 4);
+    }
+}
 
-static uint32_t tokenize_simple(GGUFFile *gf, const char *text, uint32_t *tokens, uint32_t max_tokens) {
-    // Very simple greedy longest-match tokenizer
-    uint32_t n = 0;
-    size_t text_len = strlen(text);
-    size_t pos = 0;
+static void dequant_matvec_q4_k(const void *A, const float *x, float *y,
+                                  uint32_t rows, uint32_t cols) {
+    uint32_t bpr = cols / 256;
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint8_t *row = (const uint8_t *)A + (uint64_t)r * bpr * 144;
+        float sum = 0;
+        for (uint32_t b = 0; b < bpr; b++) {
+            const uint8_t *blk = row + b * 144;
+            float d = *(const __fp16 *)blk;
+            float dmin = *(const __fp16 *)(blk + 2);
+            const uint8_t *scales = blk + 4;
+            const uint8_t *qs = blk + 16;
+            uint32_t base = b * 256;
 
-    while (pos < text_len && n < max_tokens) {
-        int best_len = 0;
-        uint32_t best_id = 0;
+            int is = 0;
+            for (int group = 0; group < 4; group++) {
+                uint8_t sc1_raw, m1_raw, sc2_raw, m2_raw;
+                get_scale_min_k4(is, scales, &sc1_raw, &m1_raw);
+                get_scale_min_k4(is + 1, scales, &sc2_raw, &m2_raw);
+                float d1 = d * sc1_raw, m1 = dmin * m1_raw;
+                float d2 = d * sc2_raw, m2 = dmin * m2_raw;
+                const uint8_t *q = qs + group * 32;
+                for (int l = 0; l < 32; l++) {
+                    sum += (d1 * (float)(q[l] & 0xF) - m1) * x[base + group * 64 + l];
+                    sum += (d2 * (float)(q[l] >> 4) - m2) * x[base + group * 64 + 32 + l];
+                }
+                is += 2;
+            }
+        }
+        y[r] = sum;
+    }
+}
 
-        // Find longest matching token
-        for (uint32_t i = 0; i < gf->n_tokens; i++) {
-            int tlen = (int)strlen(gf->tokens[i]);
-            if (tlen > best_len && pos + tlen <= text_len) {
-                if (memcmp(text + pos, gf->tokens[i], tlen) == 0) {
-                    best_len = tlen;
-                    best_id = i;
+static void dequant_matvec_q5_k(const void *A, const float *x, float *y,
+                                  uint32_t rows, uint32_t cols) {
+    uint32_t bpr = cols / 256;
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint8_t *row = (const uint8_t *)A + (uint64_t)r * bpr * 176;
+        float sum = 0;
+        for (uint32_t b = 0; b < bpr; b++) {
+            const uint8_t *blk = row + b * 176;
+            float d = *(const __fp16 *)blk;
+            float dmin = *(const __fp16 *)(blk + 2);
+            const uint8_t *scales = blk + 4;
+            const uint8_t *qh = blk + 16;
+            const uint8_t *qs = blk + 48;
+            uint32_t base = b * 256;
+
+            int is = 0;
+            for (int group = 0; group < 4; group++) {
+                uint8_t sc1_raw, m1_raw, sc2_raw, m2_raw;
+                get_scale_min_k4(is, scales, &sc1_raw, &m1_raw);
+                get_scale_min_k4(is + 1, scales, &sc2_raw, &m2_raw);
+                float d1 = d * sc1_raw, m1 = dmin * m1_raw;
+                float d2 = d * sc2_raw, m2 = dmin * m2_raw;
+                const uint8_t *q = qs + group * 32;
+                for (int l = 0; l < 32; l++) {
+                    uint8_t h0 = (qh[l] >> is) & 1;
+                    uint8_t h1 = (qh[l] >> (is + 1)) & 1;
+                    sum += (d1 * (float)((q[l] & 0xF) | (h0 << 4)) - m1) * x[base + group * 64 + l];
+                    sum += (d2 * (float)((q[l] >> 4) | (h1 << 4)) - m2) * x[base + group * 64 + 32 + l];
+                }
+                is += 2;
+            }
+        }
+        y[r] = sum;
+    }
+}
+
+static void dequant_matvec_q6_k(const void *A, const float *x, float *y,
+                                  uint32_t rows, uint32_t cols) {
+    uint32_t bpr = cols / 256;
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint8_t *row = (const uint8_t *)A + (uint64_t)r * bpr * 210;
+        float sum = 0;
+        for (uint32_t b = 0; b < bpr; b++) {
+            const uint8_t *blk = row + b * 210;
+            const uint8_t *ql = blk;
+            const uint8_t *qh = blk + 128;
+            const int8_t *sc = (const int8_t *)(blk + 192);
+            float d = *(const __fp16 *)(blk + 208);
+            uint32_t base = b * 256;
+
+            // Reference: iterate in 2 groups of 128, each with 4 sub-groups of 32
+            for (int n = 0; n < 256; n += 128) {
+                for (int l = 0; l < 32; l++) {
+                    int is = n / 16 + l / 16;
+                    int8_t q1 = (int8_t)((ql[n/2 + l +  0] & 0xF) | (((qh[n/4 + l +  0] >> 0) & 3) << 4)) - 32;
+                    int8_t q2 = (int8_t)((ql[n/2 + l + 32] & 0xF) | (((qh[n/4 + l +  0] >> 2) & 3) << 4)) - 32;
+                    int8_t q3 = (int8_t)((ql[n/2 + l +  0] >> 4)  | (((qh[n/4 + l + 32] >> 0) & 3) << 4)) - 32;
+                    int8_t q4 = (int8_t)((ql[n/2 + l + 32] >> 4)  | (((qh[n/4 + l + 32] >> 2) & 3) << 4)) - 32;
+                    sum += d * sc[is + 0] * q1 * x[base + n + l +  0];
+                    sum += d * sc[is + 2] * q2 * x[base + n + l + 32];
+                    sum += d * sc[is + 4] * q3 * x[base + n + l + 64];
+                    sum += d * sc[is + 6] * q4 * x[base + n + l + 96];
                 }
             }
         }
+        y[r] = sum;
+    }
+}
 
-        if (best_len == 0) {
-            // Skip unknown byte
-            pos++;
-            continue;
+static void matvec_f32(const float *A, const float *x, float *y,
+                        uint32_t rows, uint32_t cols) {
+    // Use Accelerate for F32 matmul
+    cblas_sgemv(CblasRowMajor, CblasNoTrans, rows, cols, 1.0f,
+                A, cols, x, 1, 0.0f, y, 1);
+}
+
+// Generic dispatcher based on tensor type
+static void tensor_matvec(const GGUFFile *gf, const TensorInfo *t,
+                          const float *x, float *y, uint32_t rows, uint32_t cols) {
+    const void *data = tdata(gf, t);
+    switch (t->type) {
+        case 0:  matvec_f32(data, x, y, rows, cols); break;
+        case 8:  dequant_matvec_q8_0(data, x, y, rows, cols); break;
+        case 12: dequant_matvec_q4_k(data, x, y, rows, cols); break;
+        case 13: dequant_matvec_q5_k(data, x, y, rows, cols); break;
+        case 14: dequant_matvec_q6_k(data, x, y, rows, cols); break;
+        default: fprintf(stderr, "Unsupported type %u\n", t->type); break;
+    }
+}
+
+// Expert matvec: pread() expert weights from SSD into pre-allocated buffer, then compute
+static void expert_matvec_stream(GGUFFile *gf, const TensorInfo *t, uint32_t expert_id,
+                                  void *weight_buf,
+                                  const float *x, float *y, uint32_t rows, uint32_t cols) {
+    // Stream expert weights from SSD
+    pread_expert(gf, t, expert_id, weight_buf);
+    // Dispatch dequant matvec on the loaded buffer
+    switch (t->type) {
+        case 12: dequant_matvec_q4_k(weight_buf, x, y, rows, cols); break;
+        case 13: dequant_matvec_q5_k(weight_buf, x, y, rows, cols); break;
+        default: fprintf(stderr, "Unsupported expert type %u\n", t->type); break;
+    }
+}
+
+// ============================================================================
+// Vector Operations (CPU)
+// ============================================================================
+
+static void rms_norm(const float *x, const float *w, float *y, int n) {
+    float sum_sq = 0;
+    for (int i = 0; i < n; i++) sum_sq += x[i] * x[i];
+    float rms = 1.0f / sqrtf(sum_sq / n + EPS);
+    for (int i = 0; i < n; i++) y[i] = x[i] * rms * w[i];
+}
+
+static void rms_norm_inplace(float *x, const float *w, int n) {
+    float sum_sq = 0;
+    for (int i = 0; i < n; i++) sum_sq += x[i] * x[i];
+    float rms = 1.0f / sqrtf(sum_sq / n + EPS);
+    for (int i = 0; i < n; i++) x[i] = x[i] * rms * w[i];
+}
+
+static float vec_dot(const float *a, const float *b, int n) {
+    float sum = 0;
+    for (int i = 0; i < n; i++) sum += a[i] * b[i];
+    return sum;
+}
+
+static void vec_add(float *y, const float *x, int n) {
+    vDSP_vadd(y, 1, x, 1, y, 1, n);
+}
+
+static void vec_scaled_add(float *y, const float *x, float s, int n) {
+    vDSP_vsma(x, 1, &s, y, 1, y, 1, n);
+}
+
+static float silu_scalar(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+static float sigmoid_scalar(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static void silu_mul(float *gate, const float *up, int n) {
+    for (int i = 0; i < n; i++) {
+        gate[i] = silu_scalar(gate[i]) * up[i];
+    }
+}
+
+// ============================================================================
+// Inference State
+// ============================================================================
+
+typedef struct {
+    // Hidden states
+    float hidden[HIDDEN_DIM];
+    float norm_out[HIDDEN_DIM];
+    float scratch[HIDDEN_DIM]; // temp buffer
+
+    // DeltaNet state
+    float dn_qkv[DN_QKV_DIM];
+    float dn_gate[DN_GATE_DIM];
+    float dn_output[DN_GATE_DIM]; // 32*128 = 4096
+    float dn_decay[DN_NUM_V_HEADS];
+    float dn_beta[DN_NUM_V_HEADS];
+    float dn_alpha_proj[DN_NUM_V_HEADS];
+    float dn_state[NUM_LAYERS][DN_NUM_V_HEADS * DN_K_DIM * DN_V_DIM]; // ~62 MB for 30 layers
+    float dn_conv_state[NUM_LAYERS][DN_QKV_DIM * DN_CONV_KERNEL];     // ~3.75 MB for 30 layers
+
+    // Full attention KV cache
+    float *kv_k[NUM_LAYERS]; // allocated only for attention layers
+    float *kv_v[NUM_LAYERS];
+
+    // Full attention scratch
+    float attn_qgate[NUM_Q_HEADS * HEAD_DIM_ATTN * 2]; // doubled for gate
+    float attn_k[NUM_KV_HEADS * HEAD_DIM_ATTN];
+    float attn_v[NUM_KV_HEADS * HEAD_DIM_ATTN];
+    float attn_out[NUM_Q_HEADS * HEAD_DIM_ATTN];
+    float attn_scores[MAX_SEQ_LEN];
+
+    // MoE
+    float router_logits[NUM_EXPERTS];
+    float expert_gate[EXPERT_FFN_DIM];
+    float expert_up[EXPERT_FFN_DIM];
+    float expert_down[HIDDEN_DIM];
+    float moe_out[HIDDEN_DIM];
+
+    // Output
+    float logits[VOCAB_SIZE];
+} InferState;
+
+static InferState *state_init(void) {
+    InferState *s = calloc(1, sizeof(InferState));
+    for (int i = 0; i < NUM_LAYERS; i++) {
+        if ((i % FULL_ATTN_INTERVAL) == FULL_ATTN_OFFSET) {
+            s->kv_k[i] = calloc(MAX_SEQ_LEN * NUM_KV_HEADS * HEAD_DIM_ATTN, sizeof(float));
+            s->kv_v[i] = calloc(MAX_SEQ_LEN * NUM_KV_HEADS * HEAD_DIM_ATTN, sizeof(float));
+        }
+    }
+    return s;
+}
+
+// Metal context removed - all compute on CPU for now.
+// Metal GPU will be added back for optimized LM head in later experiments.
+
+// ============================================================================
+// DeltaNet Forward
+// ============================================================================
+
+static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
+    char nm[128];
+    #define T(suffix) (snprintf(nm,sizeof(nm),"blk.%d." suffix,L), tfind(gf,nm))
+
+    const TensorInfo *norm_w = T("attn_norm.weight");
+    const TensorInfo *qkv_w  = T("attn_qkv.weight");
+    const TensorInfo *gate_w = T("attn_gate.weight");
+    const TensorInfo *alpha_w= T("ssm_alpha.weight");
+    const TensorInfo *beta_w = T("ssm_beta.weight");
+    const TensorInfo *a_log  = T("ssm_a");
+    const TensorInfo *dt_b   = T("ssm_dt.bias");
+    const TensorInfo *snorm  = T("ssm_norm.weight");
+    const TensorInfo *out_w  = T("ssm_out.weight");
+    const TensorInfo *conv_w = T("ssm_conv1d.weight");
+
+    // 1. Norm
+    rms_norm(s->hidden, (const float*)tdata(gf, norm_w), s->norm_out, HIDDEN_DIM);
+
+    // 2. Projections
+    tensor_matvec(gf, qkv_w, s->norm_out, s->dn_qkv, DN_QKV_DIM, HIDDEN_DIM);
+    tensor_matvec(gf, gate_w, s->norm_out, s->dn_gate, DN_GATE_DIM, HIDDEN_DIM);
+    tensor_matvec(gf, alpha_w, s->norm_out, s->dn_alpha_proj, DN_NUM_V_HEADS, HIDDEN_DIM);
+    tensor_matvec(gf, beta_w, s->norm_out, s->dn_beta, DN_NUM_V_HEADS, HIDDEN_DIM);
+
+    // 3. Conv1d step
+    // conv_w GGUF dims=[4, 8192]: innermost=4 (kernel), outermost=8192 (channels)
+    // Layout: cw[ch * 4 + k] for channel ch, kernel position k
+    const float *cw = (const float*)tdata(gf, conv_w);
+    float *cs = s->dn_conv_state[L];
+    for (int ch = 0; ch < DN_QKV_DIM; ch++) {
+        for (int k = 0; k < DN_CONV_KERNEL - 1; k++)
+            cs[ch * DN_CONV_KERNEL + k] = cs[ch * DN_CONV_KERNEL + k + 1];
+        cs[ch * DN_CONV_KERNEL + DN_CONV_KERNEL - 1] = s->dn_qkv[ch];
+        float sum = 0;
+        for (int k = 0; k < DN_CONV_KERNEL; k++)
+            sum += cs[ch * DN_CONV_KERNEL + k] * cw[ch * DN_CONV_KERNEL + k];
+        s->dn_qkv[ch] = silu_scalar(sum);
+    }
+
+    // 4. Split QKV: Q[16*128], K[16*128], V[32*128]
+    float *q = s->dn_qkv;                              // reuse in place
+    float *k = s->dn_qkv + DN_NUM_K_HEADS * DN_K_DIM;
+    float *v = s->dn_qkv + 2 * DN_NUM_K_HEADS * DN_K_DIM;
+
+    // 5. L2 normalize Q (with 1/sqrt(d) scaling) and K
+    for (int h = 0; h < DN_NUM_K_HEADS; h++) {
+        float *qh = q + h * DN_K_DIM;
+        float sq = 0;
+        for (int i = 0; i < DN_K_DIM; i++) sq += qh[i] * qh[i];
+        float inv = 1.0f / (sqrtf(sq + 1e-12f) * sqrtf((float)DN_K_DIM));
+        for (int i = 0; i < DN_K_DIM; i++) qh[i] *= inv;
+
+        float *kh = k + h * DN_K_DIM;
+        sq = 0;
+        for (int i = 0; i < DN_K_DIM; i++) sq += kh[i] * kh[i];
+        inv = 1.0f / sqrtf(sq + 1e-12f);
+        for (int i = 0; i < DN_K_DIM; i++) kh[i] *= inv;
+    }
+
+    // 6. Compute decay and beta
+    const float *alog = (const float*)tdata(gf, a_log);
+    const float *dtb  = (const float*)tdata(gf, dt_b);
+    for (int h = 0; h < DN_NUM_V_HEADS; h++) {
+        float a = -expf(alog[h]);
+        float sp_in = s->dn_alpha_proj[h] + dtb[h];
+        float sp = sp_in > 20.0f ? sp_in : logf(1.0f + expf(sp_in));
+        s->dn_decay[h] = a * sp;
+        s->dn_beta[h] = sigmoid_scalar(s->dn_beta[h]);
+    }
+
+    // 7. Delta rule state update + output
+    float *S = s->dn_state[L];
+    for (int vh = 0; vh < DN_NUM_V_HEADS; vh++) {
+        int kh = vh / (DN_NUM_V_HEADS / DN_NUM_K_HEADS); // 2 v-heads per k-head
+        float decay = expf(s->dn_decay[vh]);
+        float beta_val = s->dn_beta[vh];
+        float *Sh = S + vh * DN_K_DIM * DN_V_DIM;
+        const float *qh = q + kh * DN_K_DIM;
+        const float *kh_p = k + kh * DN_K_DIM;
+        const float *vh_p = v + vh * DN_V_DIM;
+        float *oh = s->dn_output + vh * DN_V_DIM;
+
+        // Retrieve from UN-decayed state, then scale by decay
+        // (equivalent to: decay S first, then retrieve, but saves a pass over S)
+        float retrieved[DN_V_DIM];
+        for (int j = 0; j < DN_V_DIM; j++) {
+            float sum = 0;
+            for (int i = 0; i < DN_K_DIM; i++)
+                sum += Sh[i * DN_V_DIM + j] * kh_p[i];
+            retrieved[j] = sum * decay; // scale by decay: retrieve from decayed state
         }
 
-        tokens[n++] = best_id;
-        pos += best_len;
-    }
-    return n;
-}
-
-static const char *detokenize(GGUFFile *gf, uint32_t token_id) {
-    if (token_id < gf->n_tokens) return gf->tokens[token_id];
-    return "<unk>";
-}
-
-// ============================================================================
-// Full Forward Pass: One Token
-// ============================================================================
-
-static uint32_t forward_token(MetalCtx *ctx, GGUFFile *gf, uint32_t token_id, uint32_t pos) {
-    // 1. Embedding lookup (Q8_0)
-    const TensorInfo *embd = gguf_find_tensor(gf, "token_embd.weight");
-    {
-        const char *embd_data = (const char *)gguf_tensor_data(gf, embd);
-        uint32_t blocks_per_row = HIDDEN_DIM / QK8_0;
-        const char *row = embd_data + (uint64_t)token_id * blocks_per_row * Q8_0_BLOCK_SIZE;
-        float *hidden = (float *)ctx->buf_hidden.contents;
-
-        for (uint32_t b = 0; b < blocks_per_row; b++) {
-            const char *block = row + b * Q8_0_BLOCK_SIZE;
-            float d = *(const __fp16 *)block;
-            const int8_t *qs = (const int8_t *)(block + 2);
-            for (int j = 0; j < QK8_0; j++) {
-                hidden[b * QK8_0 + j] = d * (float)qs[j];
+        // Update: S = decay*S + k ⊗ (v - retrieved_decayed) * beta
+        for (int i = 0; i < DN_K_DIM; i++) {
+            for (int j = 0; j < DN_V_DIM; j++) {
+                float delta = (vh_p[j] - retrieved[j]) * beta_val;
+                Sh[i * DN_V_DIM + j] = decay * Sh[i * DN_V_DIM + j] + kh_p[i] * delta;
             }
         }
+
+        // Read: output = S^T q
+        for (int j = 0; j < DN_V_DIM; j++) {
+            float sum = 0;
+            for (int i = 0; i < DN_K_DIM; i++)
+                sum += Sh[i * DN_V_DIM + j] * qh[i];
+            oh[j] = sum;
+        }
     }
 
-    // 2. Process all layers
-    for (int layer = 0; layer < NUM_LAYERS; layer++) {
-        // Attention/DeltaNet
-        if (is_full_attention_layer(layer)) {
-            forward_full_attention_layer(ctx, gf, layer, pos);
-        } else {
-            forward_deltanet_layer(ctx, gf, layer, pos);
-        }
-        // MoE FFN
-        forward_moe(ctx, gf, layer);
+    // 8. Gated output: rms_norm(output) * silu(gate)
+    const float *snw = (const float*)tdata(gf, snorm);
+    for (int h = 0; h < DN_NUM_V_HEADS; h++) {
+        float *oh = s->dn_output + h * DN_V_DIM;
+        rms_norm_inplace(oh, snw, DN_V_DIM);
+        float *gh = s->dn_gate + h * DN_V_DIM;
+        for (int i = 0; i < DN_V_DIM; i++)
+            oh[i] *= silu_scalar(gh[i]);
     }
+
+    // 9. Output projection: [4096] -> [2048]
+    tensor_matvec(gf, out_w, s->dn_output, s->scratch, HIDDEN_DIM, DN_GATE_DIM);
+
+    // 10. Residual
+    vec_add(s->hidden, s->scratch, HIDDEN_DIM);
+    #undef T
+}
+
+// ============================================================================
+// Full Attention Forward
+// ============================================================================
+
+static void forward_full_attn(InferState *s, GGUFFile *gf, int L, uint32_t pos) {
+    char nm[128];
+    #define T(suffix) (snprintf(nm,sizeof(nm),"blk.%d." suffix,L), tfind(gf,nm))
+
+    const TensorInfo *norm_w  = T("attn_norm.weight");
+    const TensorInfo *q_w     = T("attn_q.weight");
+    const TensorInfo *k_w     = T("attn_k.weight");
+    const TensorInfo *v_w     = T("attn_v.weight");
+    const TensorInfo *out_w   = T("attn_output.weight");
+    const TensorInfo *qnorm_w = T("attn_q_norm.weight");
+    const TensorInfo *knorm_w = T("attn_k_norm.weight");
+
+    // 1. Norm
+    rms_norm(s->hidden, (const float*)tdata(gf, norm_w), s->norm_out, HIDDEN_DIM);
+
+    // 2. Projections
+    tensor_matvec(gf, q_w, s->norm_out, s->attn_qgate, 8192, HIDDEN_DIM);
+    tensor_matvec(gf, k_w, s->norm_out, s->attn_k, NUM_KV_HEADS * HEAD_DIM_ATTN, HIDDEN_DIM);
+    tensor_matvec(gf, v_w, s->norm_out, s->attn_v, NUM_KV_HEADS * HEAD_DIM_ATTN, HIDDEN_DIM);
+
+    // 3. Split Q into queries [4096] and gate [4096]
+    // Q proj: [2048] -> [8192] = 16 heads * 512 (256 q + 256 gate)
+    float q_heads[NUM_Q_HEADS * HEAD_DIM_ATTN];
+    float gate_heads[NUM_Q_HEADS * HEAD_DIM_ATTN];
+    for (int h = 0; h < NUM_Q_HEADS; h++) {
+        memcpy(q_heads + h * HEAD_DIM_ATTN, s->attn_qgate + h * 512, HEAD_DIM_ATTN * 4);
+        memcpy(gate_heads + h * HEAD_DIM_ATTN, s->attn_qgate + h * 512 + HEAD_DIM_ATTN, HEAD_DIM_ATTN * 4);
+    }
+
+    // 4. Per-head RMS norm on Q and K
+    const float *qnw = (const float*)tdata(gf, qnorm_w);
+    const float *knw = (const float*)tdata(gf, knorm_w);
+    for (int h = 0; h < NUM_Q_HEADS; h++)
+        rms_norm_inplace(q_heads + h * HEAD_DIM_ATTN, qnw, HEAD_DIM_ATTN);
+    for (int h = 0; h < NUM_KV_HEADS; h++)
+        rms_norm_inplace(s->attn_k + h * HEAD_DIM_ATTN, knw, HEAD_DIM_ATTN);
+
+    // 5. Partial RoPE (first 64 of 256 dims)
+    for (int h = 0; h < NUM_Q_HEADS; h++) {
+        float *head = q_heads + h * HEAD_DIM_ATTN;
+        for (int i = 0; i < ROPE_DIM / 2; i++) {
+            float freq = 1.0f / powf(ROPE_THETA, (float)(2 * i) / (float)ROPE_DIM);
+            float ang = (float)pos * freq;
+            float c = cosf(ang), si = sinf(ang);
+            float v0 = head[i], v1 = head[i + ROPE_DIM / 2];
+            head[i] = v0 * c - v1 * si;
+            head[i + ROPE_DIM / 2] = v0 * si + v1 * c;
+        }
+    }
+    for (int h = 0; h < NUM_KV_HEADS; h++) {
+        float *head = s->attn_k + h * HEAD_DIM_ATTN;
+        for (int i = 0; i < ROPE_DIM / 2; i++) {
+            float freq = 1.0f / powf(ROPE_THETA, (float)(2 * i) / (float)ROPE_DIM);
+            float ang = (float)pos * freq;
+            float c = cosf(ang), si = sinf(ang);
+            float v0 = head[i], v1 = head[i + ROPE_DIM / 2];
+            head[i] = v0 * c - v1 * si;
+            head[i + ROPE_DIM / 2] = v0 * si + v1 * c;
+        }
+    }
+
+    // 6. Store K, V in cache
+    uint32_t kv_dim = NUM_KV_HEADS * HEAD_DIM_ATTN;
+    memcpy(s->kv_k[L] + pos * kv_dim, s->attn_k, kv_dim * sizeof(float));
+    memcpy(s->kv_v[L] + pos * kv_dim, s->attn_v, kv_dim * sizeof(float));
+
+    // 7. GQA attention (16 Q heads, 2 KV heads, ratio 8:1)
+    uint32_t seq_len = pos + 1;
+    float scale = 1.0f / sqrtf((float)HEAD_DIM_ATTN);
+
+    for (int h = 0; h < NUM_Q_HEADS; h++) {
+        int kvh = h / (NUM_Q_HEADS / NUM_KV_HEADS);
+        float *qh = q_heads + h * HEAD_DIM_ATTN;
+        float *oh = s->attn_out + h * HEAD_DIM_ATTN;
+
+        // Scores
+        for (uint32_t t = 0; t < seq_len; t++) {
+            float *kh = s->kv_k[L] + t * kv_dim + kvh * HEAD_DIM_ATTN;
+            s->attn_scores[t] = vec_dot(qh, kh, HEAD_DIM_ATTN) * scale;
+        }
+
+        // Softmax
+        float mx = s->attn_scores[0];
+        for (uint32_t t = 1; t < seq_len; t++) mx = fmaxf(mx, s->attn_scores[t]);
+        float sm = 0;
+        for (uint32_t t = 0; t < seq_len; t++) { s->attn_scores[t] = expf(s->attn_scores[t] - mx); sm += s->attn_scores[t]; }
+        float inv = 1.0f / sm;
+        for (uint32_t t = 0; t < seq_len; t++) s->attn_scores[t] *= inv;
+
+        // Weighted V
+        memset(oh, 0, HEAD_DIM_ATTN * sizeof(float));
+        for (uint32_t t = 0; t < seq_len; t++) {
+            float *vh = s->kv_v[L] + t * kv_dim + kvh * HEAD_DIM_ATTN;
+            vec_scaled_add(oh, vh, s->attn_scores[t], HEAD_DIM_ATTN);
+        }
+
+        // Output gate: *= sigmoid(gate)
+        float *gh = gate_heads + h * HEAD_DIM_ATTN;
+        for (int i = 0; i < HEAD_DIM_ATTN; i++)
+            oh[i] *= sigmoid_scalar(gh[i]);
+    }
+
+    // 8. Output projection: [4096] -> [2048]
+    tensor_matvec(gf, out_w, s->attn_out, s->scratch, HIDDEN_DIM, NUM_Q_HEADS * HEAD_DIM_ATTN);
+
+    // 9. Residual
+    vec_add(s->hidden, s->scratch, HIDDEN_DIM);
+    #undef T
+}
+
+// ============================================================================
+// MoE Forward
+// ============================================================================
+
+static void forward_moe(InferState *s, GGUFFile *gf, int L) {
+    char nm[128];
+    #define T(suffix) (snprintf(nm,sizeof(nm),"blk.%d." suffix,L), tfind(gf,nm))
+
+    const TensorInfo *norm_w      = T("post_attention_norm.weight");
+    const TensorInfo *router_w    = T("ffn_gate_inp.weight");
+    const TensorInfo *gate_exps   = T("ffn_gate_exps.weight");
+    const TensorInfo *up_exps     = T("ffn_up_exps.weight");
+    const TensorInfo *down_exps   = T("ffn_down_exps.weight");
+    const TensorInfo *sh_gate_w   = T("ffn_gate_shexp.weight");
+    const TensorInfo *sh_up_w     = T("ffn_up_shexp.weight");
+    const TensorInfo *sh_down_w   = T("ffn_down_shexp.weight");
+    const TensorInfo *sh_gate_inp = T("ffn_gate_inp_shexp.weight");
+
+    // 1. Norm
+    rms_norm(s->hidden, (const float*)tdata(gf, norm_w), s->norm_out, HIDDEN_DIM);
+
+    // 2. Router
+    matvec_f32((const float*)tdata(gf, router_w), s->norm_out, s->router_logits,
+               NUM_EXPERTS, HIDDEN_DIM);
+
+    // 3. Softmax + Top-K on CPU
+    float mx = s->router_logits[0];
+    for (int i = 1; i < NUM_EXPERTS; i++) mx = fmaxf(mx, s->router_logits[i]);
+    float sm = 0;
+    for (int i = 0; i < NUM_EXPERTS; i++) { s->router_logits[i] = expf(s->router_logits[i] - mx); sm += s->router_logits[i]; }
+    for (int i = 0; i < NUM_EXPERTS; i++) s->router_logits[i] /= sm;
+
+    uint32_t top_idx[TOP_K_EXPERTS];
+    float top_w[TOP_K_EXPERTS];
+    for (int k = 0; k < TOP_K_EXPERTS; k++) {
+        float best = -1; uint32_t bi = 0;
+        for (int j = 0; j < NUM_EXPERTS; j++) {
+            int skip = 0;
+            for (int p = 0; p < k; p++) if (top_idx[p] == (uint32_t)j) { skip = 1; break; }
+            if (!skip && s->router_logits[j] > best) { best = s->router_logits[j]; bi = j; }
+        }
+        top_idx[k] = bi; top_w[k] = best;
+    }
+    float w_sum = 0;
+    for (int k = 0; k < TOP_K_EXPERTS; k++) w_sum += top_w[k];
+    for (int k = 0; k < TOP_K_EXPERTS; k++) top_w[k] /= w_sum;
+
+    // 4. Process experts - stream each from SSD via pread()
+    memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
+    for (int k = 0; k < TOP_K_EXPERTS; k++) {
+        uint32_t eid = top_idx[k];
+
+        // Gate + Up: [2048] -> [512] each (Q4_K) - streamed from SSD
+        expert_matvec_stream(gf, gate_exps, eid, gf->expert_gate_buf,
+                            s->norm_out, s->expert_gate, EXPERT_FFN_DIM, HIDDEN_DIM);
+        expert_matvec_stream(gf, up_exps, eid, gf->expert_up_buf,
+                            s->norm_out, s->expert_up, EXPERT_FFN_DIM, HIDDEN_DIM);
+
+        // SiLU(gate) * up
+        silu_mul(s->expert_gate, s->expert_up, EXPERT_FFN_DIM);
+
+        // Down: [512] -> [2048] (Q5_K) - streamed from SSD
+        expert_matvec_stream(gf, down_exps, eid, gf->expert_down_buf,
+                            s->expert_gate, s->expert_down, HIDDEN_DIM, EXPERT_FFN_DIM);
+
+        // Accumulate
+        vec_scaled_add(s->moe_out, s->expert_down, top_w[k], HIDDEN_DIM);
+    }
+
+    // 5. Shared expert
+    tensor_matvec(gf, sh_gate_w, s->norm_out, s->expert_gate, SHARED_FFN_DIM, HIDDEN_DIM);
+    tensor_matvec(gf, sh_up_w, s->norm_out, s->expert_up, SHARED_FFN_DIM, HIDDEN_DIM);
+    silu_mul(s->expert_gate, s->expert_up, SHARED_FFN_DIM);
+    tensor_matvec(gf, sh_down_w, s->expert_gate, s->expert_down, HIDDEN_DIM, SHARED_FFN_DIM);
+
+    // Shared expert gate
+    float sig = sigmoid_scalar(vec_dot((const float*)tdata(gf, sh_gate_inp), s->norm_out, HIDDEN_DIM));
+    vec_scaled_add(s->moe_out, s->expert_down, sig, HIDDEN_DIM);
+
+    // 6. Residual
+    vec_add(s->hidden, s->moe_out, HIDDEN_DIM);
+    #undef T
+}
+
+// ============================================================================
+// Embedding Lookup (Q8_0)
+// ============================================================================
+
+static void embed_token(const GGUFFile *gf, uint32_t token_id, float *out) {
+    const TensorInfo *emb = tfind(gf, "token_embd.weight");
+    const uint8_t *data = (const uint8_t*)tdata(gf, emb);
+    uint32_t bpr = HIDDEN_DIM / 32;
+    const uint8_t *row = data + (uint64_t)token_id * bpr * 34;
+    for (uint32_t b = 0; b < bpr; b++) {
+        float d = *(const __fp16*)(row + b * 34);
+        const int8_t *qs = (const int8_t*)(row + b * 34 + 2);
+        for (int j = 0; j < 32; j++)
+            out[b * 32 + j] = d * (float)qs[j];
+    }
+}
+
+// ============================================================================
+// Token Generation
+// ============================================================================
+
+static int debug_token = 0; // set to 1 for first token debug
+
+static void debug_vec(const char *label, const float *v, int n) {
+    if (!debug_token) return;
+    float mn = v[0], mx = v[0], sum = 0;
+    for (int i = 0; i < n; i++) {
+        if (v[i] < mn) mn = v[i];
+        if (v[i] > mx) mx = v[i];
+        sum += v[i];
+    }
+    fprintf(stderr, "  [%s] n=%d min=%.6f max=%.6f mean=%.6f first=[%.6f,%.6f,%.6f]\n",
+            label, n, mn, mx, sum/n, v[0], v[1], v[2]);
+}
+
+static uint32_t forward_token(InferState *s, GGUFFile *gf,
+                               uint32_t token_id, uint32_t pos) {
+    // 1. Embedding
+    embed_token(gf, token_id, s->hidden);
+    debug_vec("embed", s->hidden, HIDDEN_DIM);
+
+    // 2. Layers
+    for (int L = 0; L < NUM_LAYERS; L++) {
+        if ((L % FULL_ATTN_INTERVAL) == FULL_ATTN_OFFSET) {
+            forward_full_attn(s, gf, L, pos);
+        } else {
+            forward_deltanet(s, gf, L);
+        }
+        if (debug_token && L == 0)
+            debug_vec("after_attn_L0", s->hidden, HIDDEN_DIM);
+
+        forward_moe(s, gf, L);
+
+        if (debug_token && L < 3)
+            debug_vec(L == 0 ? "after_moe_L0" : L == 1 ? "after_moe_L1" : "after_moe_L2",
+                     s->hidden, HIDDEN_DIM);
+    }
+
+    debug_vec("final_hidden", s->hidden, HIDDEN_DIM);
 
     // 3. Final norm
-    const TensorInfo *final_norm = gguf_find_tensor(gf, "output_norm.weight");
-    {
-        float eps = 1e-6f;
-        id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-        dispatch_rms_norm(ctx, enc, ctx->buf_hidden,
-                         gguf_tensor_data(gf, final_norm), final_norm->data_size,
-                         ctx->buf_norm_out, HIDDEN_DIM, eps);
-        [enc endEncoding];
-        [cmd commit];
-        [cmd waitUntilCompleted];
-    }
+    const TensorInfo *fnorm = tfind(gf, "output_norm.weight");
+    rms_norm(s->hidden, (const float*)tdata(gf, fnorm), s->norm_out, HIDDEN_DIM);
+    debug_vec("final_norm", s->norm_out, HIDDEN_DIM);
 
-    // 4. LM head: [HIDDEN_DIM] -> [VOCAB_SIZE] (Q6_K)
-    const TensorInfo *lm_head = gguf_find_tensor(gf, "output.weight");
-    {
-        id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-        dispatch_matvec(ctx, enc, ctx->ps_matvec_q6_k,
-                       gguf_tensor_data(gf, lm_head), lm_head->data_size,
-                       ctx->buf_norm_out, ctx->buf_logits,
-                       VOCAB_SIZE, HIDDEN_DIM);
-        [enc endEncoding];
-        [cmd commit];
-        [cmd waitUntilCompleted];
-    }
+    // 4. LM head on CPU (Q6_K)
+    const TensorInfo *lm_head = tfind(gf, "output.weight");
+    dequant_matvec_q6_k(tdata(gf, lm_head), s->norm_out, s->logits, VOCAB_SIZE, HIDDEN_DIM);
+    debug_vec("logits", s->logits, 20);
 
-    // 5. Sample (greedy for now)
-    float *logits = (float *)ctx->buf_logits.contents;
+    // 5. Greedy sample
     uint32_t best = 0;
-    float best_val = logits[0];
+    float best_val = s->logits[0];
     for (uint32_t i = 1; i < VOCAB_SIZE; i++) {
-        if (logits[i] > best_val) { best_val = logits[i]; best = i; }
+        if (s->logits[i] > best_val) { best_val = s->logits[i]; best = i; }
     }
+    if (debug_token) fprintf(stderr, "  [sample] token=%u logit=%.4f\n", best, best_val);
+    debug_token = 0;
     return best;
 }
 
 // ============================================================================
-// Main: Experiment Harness
+// Simple Tokenizer
+// ============================================================================
+
+static uint32_t tokenize(GGUFFile *gf, const char *text, uint32_t *out, uint32_t max) {
+    uint32_t n = 0;
+    size_t len = strlen(text), pos = 0;
+    while (pos < len && n < max) {
+        int bl = 0; uint32_t bi = 0;
+        for (uint32_t i = 0; i < gf->n_tokens; i++) {
+            int tl = (int)strlen(gf->tokens[i]);
+            if (tl > bl && pos + tl <= len && memcmp(text + pos, gf->tokens[i], tl) == 0) {
+                bl = tl; bi = i;
+            }
+        }
+        if (bl == 0) { pos++; continue; }
+        out[n++] = bi; pos += bl;
+    }
+    return n;
+}
+
+// ============================================================================
+// Main
 // ============================================================================
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         const char *model_path = "/Users/Yue/.cache/llmfit/models/Qwen3.5-35B-A3B-Q4_K_M.gguf";
-        const char *shader_path = "shaders.metal";
-        const char *prompt = "Hello! I'm a large language model running on a MacBook.";
+        const char *prompt = "Hello! Tell me about yourself.";
+        uint32_t max_gen = 50;
 
         if (argc > 1) prompt = argv[1];
-        if (argc > 2) model_path = argv[2];
+        if (argc > 2) max_gen = atoi(argv[2]);
 
-        printf("=== Flash Inference Engine ===\n");
-        printf("Model: %s\n", model_path);
-        printf("Prompt: %s\n\n", prompt);
+        printf("=== Flash Inference Engine v3 ===\n");
+        printf("Model: Qwen3.5-35B-A3B (Q4_K_M)\n");
+        printf("Backend: CPU + pread() expert streaming from SSD\n\n");
 
-        // Load GGUF
-        printf("Loading model...\n");
-        struct timespec ts_start, ts_end;
-        clock_gettime(CLOCK_MONOTONIC, &ts_start);
-
+        struct timespec ts0, ts1;
+        clock_gettime(CLOCK_MONOTONIC, &ts0);
         GGUFFile *gf = gguf_open(model_path);
-        if (!gf) { fprintf(stderr, "Failed to open GGUF\n"); return 1; }
+        if (!gf) return 1;
+        clock_gettime(CLOCK_MONOTONIC, &ts1);
+        printf("Model loaded in %.2f s\n\n", (ts1.tv_sec-ts0.tv_sec) + (ts1.tv_nsec-ts0.tv_nsec)/1e9);
 
-        clock_gettime(CLOCK_MONOTONIC, &ts_end);
-        double load_time = (ts_end.tv_sec - ts_start.tv_sec) + (ts_end.tv_nsec - ts_start.tv_nsec) / 1e9;
-        printf("Model loaded in %.2f s\n", load_time);
+        InferState *state = state_init();
 
-        // Init Metal
-        printf("Initializing Metal...\n");
-        MetalCtx *ctx = metal_init(shader_path);
-        printf("Metal initialized: %s\n\n", ctx->device.name.UTF8String);
-
-        // Tokenize prompt
+        // Tokenize
         uint32_t tokens[MAX_SEQ_LEN];
-        uint32_t n_tokens = tokenize_simple(gf, prompt, tokens, MAX_SEQ_LEN);
-        printf("Prompt tokens: %u\n", n_tokens);
+        uint32_t n_tok = tokenize(gf, prompt, tokens, MAX_SEQ_LEN);
+        printf("Prompt: \"%s\" (%u tokens)\n\n", prompt, n_tok);
 
-        // Generation
-        uint32_t max_gen = 100;
-        uint32_t total_tokens = 0;
-        double total_gen_time = 0;
-
-        printf("\n--- Generation ---\n");
-        printf("%s", prompt);
+        // Prefill
+        printf("--- Output ---\n%s", prompt);
         fflush(stdout);
 
-        // Process prompt tokens (prefill)
-        clock_gettime(CLOCK_MONOTONIC, &ts_start);
-        uint32_t next_token = 0;
-        for (uint32_t i = 0; i < n_tokens; i++) {
-            next_token = forward_token(ctx, gf, tokens[i], i);
-        }
-        clock_gettime(CLOCK_MONOTONIC, &ts_end);
-        double prefill_time = (ts_end.tv_sec - ts_start.tv_sec) + (ts_end.tv_nsec - ts_start.tv_nsec) / 1e9;
-        printf("\n[Prefill: %.2f s, %.2f tok/s]\n", prefill_time, n_tokens / prefill_time);
+        clock_gettime(CLOCK_MONOTONIC, &ts0);
+        debug_token = 1; // enable debug for first token
+        uint32_t next = 0;
+        for (uint32_t i = 0; i < n_tok; i++)
+            next = forward_token(state, gf, tokens[i], i);
+        clock_gettime(CLOCK_MONOTONIC, &ts1);
+        double pf = (ts1.tv_sec-ts0.tv_sec) + (ts1.tv_nsec-ts0.tv_nsec)/1e9;
+        printf("\n[Prefill: %u tok in %.2f s = %.2f tok/s]\n", n_tok, pf, n_tok/pf);
+        fflush(stdout);
 
-        // Autoregressive generation
-        uint32_t pos = n_tokens;
-        uint32_t eos_token = 248046; // from GGUF metadata
+        // Generate
+        uint32_t pos = n_tok;
+        double gen_time = 0;
+        uint32_t gen_count = 0;
+        uint32_t eos = 248046;
 
-        clock_gettime(CLOCK_MONOTONIC, &ts_start);
         for (uint32_t g = 0; g < max_gen; g++) {
-            const char *text = detokenize(gf, next_token);
-            printf("%s", text);
+            printf("%s", gf->tokens[next]);
             fflush(stdout);
+            if (next == eos) break;
 
-            if (next_token == eos_token) break;
-
-            struct timespec t0, t1;
-            clock_gettime(CLOCK_MONOTONIC, &t0);
-            next_token = forward_token(ctx, gf, next_token, pos);
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-
-            double dt = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-            total_gen_time += dt;
-            total_tokens++;
-            pos++;
+            clock_gettime(CLOCK_MONOTONIC, &ts0);
+            next = forward_token(state, gf, next, pos++);
+            clock_gettime(CLOCK_MONOTONIC, &ts1);
+            gen_time += (ts1.tv_sec-ts0.tv_sec) + (ts1.tv_nsec-ts0.tv_nsec)/1e9;
+            gen_count++;
         }
-        clock_gettime(CLOCK_MONOTONIC, &ts_end);
 
         printf("\n\n--- Results ---\n");
-        printf("tokens_generated: %u\n", total_tokens);
-        printf("generation_time:  %.2f s\n", total_gen_time);
-        if (total_tokens > 0) {
-            double tok_per_sec = (double)total_tokens / total_gen_time;
-            printf("tokens_per_sec:   %.2f\n", tok_per_sec);
-            printf("ms_per_token:     %.1f\n", 1000.0 * total_gen_time / total_tokens);
+        printf("tokens_generated: %u\n", gen_count);
+        printf("generation_time:  %.2f s\n", gen_time);
+        if (gen_count > 0) {
+            printf("tokens_per_sec:   %.2f\n", gen_count / gen_time);
+            printf("ms_per_token:     %.1f\n", 1000.0 * gen_time / gen_count);
         }
-
         return 0;
     }
 }
