@@ -1269,6 +1269,11 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
         forward_moe(s, gf, L);
         clock_gettime(CLOCK_MONOTONIC, &ta1);
         t_moe += (ta1.tv_sec-ta0.tv_sec) + (ta1.tv_nsec-ta0.tv_nsec)/1e9;
+
+        if (debug_token && (L < 4 || L == 39)) {
+            char lbl[32]; snprintf(lbl, sizeof(lbl), "L%d", L);
+            debug_vec(lbl, s->hidden, HIDDEN_DIM);
+        }
     }
 
     debug_vec("final_hidden", s->hidden, HIDDEN_DIM);
@@ -1363,11 +1368,13 @@ int main(int argc, const char *argv[]) {
         // Tokenize the actual prompt
         uint32_t prompt_toks = tokenize(gf, prompt, tokens + n_tok, MAX_SEQ_LEN - n_tok);
         n_tok += prompt_toks;
-        // Chat template suffix
+        // Chat template suffix (Qwen3.5 thinking model requires <think>)
         tokens[n_tok++] = 248046; // <|im_end|>
         tokens[n_tok++] = 198;   // \n
         tokens[n_tok++] = 248045; // <|im_start|>
         tokens[n_tok++] = 74455; // assistant
+        tokens[n_tok++] = 198;   // \n
+        tokens[n_tok++] = 248068; // <think>
         tokens[n_tok++] = 198;   // \n
 
         printf("Prompt: \"%s\" (%u tokens with chat template)\n\n", prompt, n_tok);
@@ -1393,12 +1400,12 @@ int main(int argc, const char *argv[]) {
         uint32_t pos = n_tok;
         double gen_time = 0;
         uint32_t gen_count = 0;
-        uint32_t eos = 248046;
+        uint32_t eos = 248046; // <|im_end|>
 
         for (uint32_t g = 0; g < max_gen; g++) {
             printf("%s", gf->tokens[next]);
             fflush(stdout);
-            if (next == eos) break;
+            if (next == eos || next == 248044) break; // <|im_end|> or <|endoftext|>
 
             clock_gettime(CLOCK_MONOTONIC, &ts0);
             next = forward_token(state, gf, mtl, next, pos++);
