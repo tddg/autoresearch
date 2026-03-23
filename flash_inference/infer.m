@@ -253,10 +253,10 @@ static void pread_expert(const GGUFFile *gf, const TensorInfo *t, uint32_t exper
 // y[rows] = A[rows,cols] * x[cols]
 // ============================================================================
 
-static void dequant_matvec_q8_0(const void *A, const float *x, float *y,
-                                 uint32_t rows, uint32_t cols) {
+static void dequant_matvec_q8_0_range(const void *A, const float *x, float *y,
+                                       uint32_t row_start, uint32_t row_end, uint32_t cols) {
     uint32_t bpr = cols / 32;
-    for (uint32_t r = 0; r < rows; r++) {
+    for (uint32_t r = row_start; r < row_end; r++) {
         const uint8_t *row = (const uint8_t *)A + (uint64_t)r * bpr * 34;
         float32x4_t acc0 = vdupq_n_f32(0), acc1 = vdupq_n_f32(0);
         for (uint32_t b = 0; b < bpr; b++) {
@@ -265,11 +265,9 @@ static void dequant_matvec_q8_0(const void *A, const float *x, float *y,
             float32x4_t vd = vdupq_n_f32(d);
             const int8_t *qs = (const int8_t *)(blk + 2);
             const float *xp = x + b * 32;
-            // Process 32 int8 values in 4 groups of 8
             for (int g = 0; g < 4; g++) {
                 int8x8_t qi = vld1_s8(qs + g * 8);
                 int16x8_t qi16 = vmovl_s8(qi);
-                // Convert to float and multiply
                 float32x4_t qf0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(qi16)));
                 float32x4_t qf1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(qi16)));
                 float32x4_t x0 = vld1q_f32(xp + g * 8);
@@ -280,6 +278,24 @@ static void dequant_matvec_q8_0(const void *A, const float *x, float *y,
         }
         float32x4_t sum4 = vaddq_f32(acc0, acc1);
         y[r] = vaddvq_f32(sum4);
+    }
+}
+
+static void dequant_matvec_q8_0(const void *A, const float *x, float *y,
+                                 uint32_t rows, uint32_t cols) {
+    // Multithread for large matmuls (>1000 rows)
+    if (rows >= 1000) {
+        dispatch_group_t g = dispatch_group_create();
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        int nt = 4;
+        uint32_t per = rows / nt;
+        for (int t = 0; t < nt; t++) {
+            uint32_t s = t * per, e = (t == nt-1) ? rows : (t+1) * per;
+            dispatch_group_async(g, q, ^{ dequant_matvec_q8_0_range(A, x, y, s, e, cols); });
+        }
+        dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+    } else {
+        dequant_matvec_q8_0_range(A, x, y, 0, rows, cols);
     }
 }
 
