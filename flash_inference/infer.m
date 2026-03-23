@@ -4,6 +4,7 @@
 // Expert weights streamed on-demand per token per layer.
 
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 #import <Accelerate/Accelerate.h>
 #import <sys/stat.h>
 #import <arm_neon.h>
@@ -287,7 +288,7 @@ static void dequant_matvec_q8_0(const void *A, const float *x, float *y,
     if (rows >= 1000) {
         dispatch_group_t g = dispatch_group_create();
         dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-        int nt = 4;
+        int nt = 8;
         uint32_t per = rows / nt;
         for (int t = 0; t < nt; t++) {
             uint32_t s = t * per, e = (t == nt-1) ? rows : (t+1) * per;
@@ -643,8 +644,99 @@ static InferState *state_init(void) {
     return s;
 }
 
-// Metal context removed - all compute on CPU for now.
-// Metal GPU will be added back for optimized LM head in later experiments.
+// ============================================================================
+// Metal GPU Context (for LM head only - 248K rows benefits from GPU parallelism)
+// ============================================================================
+typedef struct {
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue;
+    id<MTLComputePipelineState> ps_q6k;
+    id<MTLBuffer> buf_weight;
+    id<MTLBuffer> buf_input;
+    id<MTLBuffer> buf_output;
+} MetalLMHead;
+
+static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size) {
+    MetalLMHead *m = calloc(1, sizeof(MetalLMHead));
+    m->device = MTLCreateSystemDefaultDevice();
+    m->queue = [m->device newCommandQueue];
+
+    // Corrected Q6_K shader matching ggml reference
+    NSString *src = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void q6k_matvec(\n"
+    "    device const uchar* A [[buffer(0)]],\n"
+    "    device const float* x [[buffer(1)]],\n"
+    "    device float* y [[buffer(2)]],\n"
+    "    constant uint& rows [[buffer(3)]],\n"
+    "    constant uint& cols [[buffer(4)]],\n"
+    "    uint tid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (tid >= rows) return;\n"
+    "    uint bpr = cols / 256;\n"
+    "    device const uchar* row = A + uint64_t(tid) * bpr * 210;\n"
+    "    float sum = 0.0f;\n"
+    "    for (uint b = 0; b < bpr; b++) {\n"
+    "        device const uchar* blk = row + b * 210;\n"
+    "        device const uchar* ql = blk;\n"
+    "        device const uchar* qh = blk + 128;\n"
+    "        device const char* sc = (device const char*)(blk + 192);\n"
+    "        float d = float(*(device const half*)(blk + 208));\n"
+    "        uint base = b * 256;\n"
+    "        for (uint n = 0; n < 256; n += 128) {\n"
+    "            uint ql_off = n / 2;\n"
+    "            uint qh_off = n / 4;\n"
+    "            uint sc_off = n / 16;\n"
+    "            for (uint l = 0; l < 32; l++) {\n"
+    "                uint is = l / 16;\n"
+    "                uchar qh_byte = qh[qh_off + l];\n"
+    "                int q1 = int((ql[ql_off+l]&0xF)|((uint(qh_byte>>0)&3)<<4))-32;\n"
+    "                int q2 = int((ql[ql_off+l+32]&0xF)|((uint(qh_byte>>2)&3)<<4))-32;\n"
+    "                int q3 = int((ql[ql_off+l]>>4)|((uint(qh_byte>>4)&3)<<4))-32;\n"
+    "                int q4 = int((ql[ql_off+l+32]>>4)|((uint(qh_byte>>6)&3)<<4))-32;\n"
+    "                sum += d*float(sc[sc_off+is])*float(q1)*x[base+n+l];\n"
+    "                sum += d*float(sc[sc_off+is+2])*float(q2)*x[base+n+l+32];\n"
+    "                sum += d*float(sc[sc_off+is+4])*float(q3)*x[base+n+l+64];\n"
+    "                sum += d*float(sc[sc_off+is+6])*float(q4)*x[base+n+l+96];\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    y[tid] = sum;\n"
+    "}\n";
+
+    NSError *err = nil;
+    id<MTLLibrary> lib = [m->device newLibraryWithSource:src options:nil error:&err];
+    if (!lib) { fprintf(stderr, "Metal shader error: %s\n", err.localizedDescription.UTF8String); exit(1); }
+    m->ps_q6k = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q6k_matvec"] error:&err];
+
+    // Copy LM head weights to Metal buffer (NOT mmap - explicit copy to GPU-visible memory)
+    m->buf_weight = [m->device newBufferWithBytes:weight_data length:weight_size options:MTLResourceStorageModeShared];
+    m->buf_input = [m->device newBufferWithLength:HIDDEN_DIM * 4 options:MTLResourceStorageModeShared];
+    m->buf_output = [m->device newBufferWithLength:VOCAB_SIZE * 4 options:MTLResourceStorageModeShared];
+
+    printf("Metal GPU: %s (LM head on GPU)\n", m->device.name.UTF8String);
+    return m;
+}
+
+static void metal_lm_head_compute(MetalLMHead *m, const float *input, float *output) {
+    memcpy(m->buf_input.contents, input, HIDDEN_DIM * sizeof(float));
+    id<MTLCommandBuffer> cmd = [m->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    uint32_t rows = VOCAB_SIZE, cols = HIDDEN_DIM;
+    [enc setComputePipelineState:m->ps_q6k];
+    [enc setBuffer:m->buf_weight offset:0 atIndex:0];
+    [enc setBuffer:m->buf_input offset:0 atIndex:1];
+    [enc setBuffer:m->buf_output offset:0 atIndex:2];
+    [enc setBytes:&rows length:4 atIndex:3];
+    [enc setBytes:&cols length:4 atIndex:4];
+    NSUInteger tpg = MIN((NSUInteger)256, m->ps_q6k.maxTotalThreadsPerThreadgroup);
+    [enc dispatchThreads:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+    [enc endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    memcpy(output, m->buf_output.contents, VOCAB_SIZE * sizeof(float));
+}
 
 // ============================================================================
 // DeltaNet Forward
@@ -1044,7 +1136,7 @@ static void embed_token(const GGUFFile *gf, uint32_t token_id, float *out) {
 // Token Generation
 // ============================================================================
 
-static uint32_t forward_token(InferState *s, GGUFFile *gf,
+static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
                                uint32_t token_id, uint32_t pos) {
     // 1. Embedding
     embed_token(gf, token_id, s->hidden);
@@ -1076,11 +1168,10 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf,
     const TensorInfo *fnorm = tfind(gf, "output_norm.weight");
     rms_norm(s->hidden, (const float*)tdata(gf, fnorm), s->norm_out, HIDDEN_DIM);
 
-    // 4. LM head on CPU (Q6_K)
+    // 4. LM head on Metal GPU (Q6_K)
     struct timespec tlm0, tlm1;
     clock_gettime(CLOCK_MONOTONIC, &tlm0);
-    const TensorInfo *lm_head = tfind(gf, "output.weight");
-    dequant_matvec_q6_k_mt(tdata(gf, lm_head), s->norm_out, s->logits, VOCAB_SIZE, HIDDEN_DIM);
+    metal_lm_head_compute(mtl, s->norm_out, s->logits);
     clock_gettime(CLOCK_MONOTONIC, &tlm1);
     t_lmhead += (tlm1.tv_sec-tlm0.tv_sec) + (tlm1.tv_nsec-tlm0.tv_nsec)/1e9;
 
@@ -1144,7 +1235,11 @@ int main(int argc, const char *argv[]) {
         GGUFFile *gf = gguf_open(model_path);
         if (!gf) return 1;
         clock_gettime(CLOCK_MONOTONIC, &ts1);
-        printf("Model loaded in %.2f s\n\n", (ts1.tv_sec-ts0.tv_sec) + (ts1.tv_nsec-ts0.tv_nsec)/1e9);
+        printf("Model loaded in %.2f s\n", (ts1.tv_sec-ts0.tv_sec) + (ts1.tv_nsec-ts0.tv_nsec)/1e9);
+
+        // Init Metal GPU for LM head
+        const TensorInfo *lm_tensor = tfind(gf, "output.weight");
+        MetalLMHead *mtl = metal_lm_init(tdata(gf, lm_tensor), lm_tensor->data_size);
 
         InferState *state = state_init();
 
@@ -1176,7 +1271,7 @@ int main(int argc, const char *argv[]) {
         debug_token = 0;
         uint32_t next = 0;
         for (uint32_t i = 0; i < n_tok; i++) {
-            next = forward_token(state, gf, tokens[i], i);
+            next = forward_token(state, gf, mtl, tokens[i], i);
             fprintf(stderr, "  prefill[%u] token_in=%u -> predicted=%u ('%s')\n",
                     i, tokens[i], next, gf->tokens[next]);
         }
@@ -1197,7 +1292,7 @@ int main(int argc, const char *argv[]) {
             if (next == eos) break;
 
             clock_gettime(CLOCK_MONOTONIC, &ts0);
-            next = forward_token(state, gf, next, pos++);
+            next = forward_token(state, gf, mtl, next, pos++);
             clock_gettime(CLOCK_MONOTONIC, &ts1);
             gen_time += (ts1.tv_sec-ts0.tv_sec) + (ts1.tv_nsec-ts0.tv_nsec)/1e9;
             gen_count++;
