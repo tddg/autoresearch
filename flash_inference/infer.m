@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <Accelerate/Accelerate.h>
+#import <sys/mman.h>
 #import <sys/stat.h>
 #import <arm_neon.h>
 #import <fcntl.h>
@@ -85,6 +86,11 @@ typedef struct {
     void *expert_down_bufs[TOP_K_EXPERTS];
     uint64_t expert_gate_sz;
     uint64_t expert_down_sz;
+
+    // mmap of the GGUF file for direct expert access (OS handles paging)
+    // Only expert data is accessed via mmap; non-expert data loaded via pread at init
+    const char *expert_mmap;
+    size_t expert_mmap_size;
 } GGUFFile;
 
 static uint64_t type_size(uint32_t type, uint64_t n) {
@@ -221,6 +227,10 @@ static GGUFFile *gguf_open(const char *path) {
     printf("Expert buffers: %d x 3 x %.0f KB = %.1f MB\n",
            TOP_K_EXPERTS, gate_up_sz / 1024.0,
            TOP_K_EXPERTS * (2 * gate_up_sz + down_sz) / (1024.0 * 1024.0));
+
+    // Expert mmap disabled — pread is faster (mmap causes page fault overhead)
+    gf->expert_mmap = NULL;
+    gf->expert_mmap_size = 0;
 
     return gf;
 }
@@ -750,10 +760,11 @@ static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size)
     m->device = MTLCreateSystemDefaultDevice();
     m->queue = [m->device newCommandQueue];
 
-    // Corrected Q6_K shader matching ggml reference
+    // Q6_K shader with threadgroup shared memory for input vector
     NSString *src = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
+    "constant uint COLS = 2048;\n"
     "kernel void q6k_matvec(\n"
     "    device const uchar* A [[buffer(0)]],\n"
     "    device const float* x [[buffer(1)]],\n"
@@ -1138,6 +1149,48 @@ static void forward_full_attn(InferState *s, GGUFFile *gf, int L, uint32_t pos) 
 }
 
 // ============================================================================
+// Expert thread worker for MoE
+// ============================================================================
+typedef struct {
+    GGUFFile *gf;
+    const TensorInfo *gate_t, *up_t, *down_t;
+    uint32_t eid;
+    int kk;
+    const float *input;
+    float *output; // [HIDDEN_DIM]
+} ExpertWorkItem;
+
+static void *expert_worker(void *arg) {
+    ExpertWorkItem *w = (ExpertWorkItem *)arg;
+    // Use mmap pointer directly if available (avoids pread syscall for cached pages)
+    // Otherwise fall back to pread
+    if (w->gf->expert_mmap) {
+        // Direct mmap access — OS handles paging from SSD transparently
+        const void *gate_data = w->gf->expert_mmap + w->gf->tensor_data_offset +
+            w->gate_t->offset + w->eid * type_size(w->gate_t->type, w->gate_t->dims[0] * w->gate_t->dims[1]);
+        const void *up_data = w->gf->expert_mmap + w->gf->tensor_data_offset +
+            w->up_t->offset + w->eid * type_size(w->up_t->type, w->up_t->dims[0] * w->up_t->dims[1]);
+        const void *down_data = w->gf->expert_mmap + w->gf->tensor_data_offset +
+            w->down_t->offset + w->eid * type_size(w->down_t->type, w->down_t->dims[0] * w->down_t->dims[1]);
+        float gate_out[EXPERT_FFN_DIM], up_out[EXPERT_FFN_DIM];
+        fused_gate_up_q4k(gate_data, up_data, w->input, gate_out, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
+        silu_mul(gate_out, up_out, EXPERT_FFN_DIM);
+        dequant_matvec_q5_k(down_data, gate_out, w->output, HIDDEN_DIM, EXPERT_FFN_DIM);
+    } else {
+        pread_expert(w->gf, w->gate_t, w->eid, w->gf->expert_gate_bufs[w->kk]);
+        pread_expert(w->gf, w->up_t, w->eid, w->gf->expert_up_bufs[w->kk]);
+        pread_expert(w->gf, w->down_t, w->eid, w->gf->expert_down_bufs[w->kk]);
+        float gate_out[EXPERT_FFN_DIM], up_out[EXPERT_FFN_DIM];
+        fused_gate_up_q4k(w->gf->expert_gate_bufs[w->kk], w->gf->expert_up_bufs[w->kk],
+                         w->input, gate_out, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
+        silu_mul(gate_out, up_out, EXPERT_FFN_DIM);
+        dequant_matvec_q5_k(w->gf->expert_down_bufs[w->kk], gate_out,
+                           w->output, HIDDEN_DIM, EXPERT_FFN_DIM);
+    }
+    return NULL;
+}
+
+// ============================================================================
 // MoE Forward
 // ============================================================================
 
@@ -1190,35 +1243,19 @@ static void forward_moe(InferState *s, GGUFFile *gf, int L) {
         fprintf(stderr, "]\n");
     }
 
-    // 4. Process all experts in one parallel pass: pread + compute per expert
+    // 4. Process all experts with pthreads (lower overhead than GCD)
     memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
     static float s_expert_downs[TOP_K_EXPERTS][HIDDEN_DIM];
-    static int64_t s_io_ns = 0, s_compute_ns = 0;
-    static int s_moe_calls = 0;
-    const float *norm_ptr = s->norm_out;
+    static ExpertWorkItem ework[TOP_K_EXPERTS];
+    static pthread_t ethreads[TOP_K_EXPERTS];
 
-    dispatch_group_t io_group = dispatch_group_create();
-    dispatch_queue_t io_queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     for (int k = 0; k < TOP_K_EXPERTS; k++) {
-        const int kk = k;
-        const uint32_t eid = top_idx[k];
-        dispatch_group_async(io_group, io_queue, ^{
-            // Parallel pread gate + up
-            pread_expert(gf, gate_exps, eid, gf->expert_gate_bufs[kk]);
-            pread_expert(gf, up_exps, eid, gf->expert_up_bufs[kk]);
-            // Fused gate+up: reads input once, produces both outputs
-            float gate_out[EXPERT_FFN_DIM], up_out[EXPERT_FFN_DIM];
-            fused_gate_up_q4k(gf->expert_gate_bufs[kk], gf->expert_up_bufs[kk],
-                             norm_ptr, gate_out, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
-            silu_mul(gate_out, up_out, EXPERT_FFN_DIM);
-            // Down projection
-            pread_expert(gf, down_exps, eid, gf->expert_down_bufs[kk]);
-            dequant_matvec_q5_k(gf->expert_down_bufs[kk], gate_out,
-                               s_expert_downs[kk], HIDDEN_DIM, EXPERT_FFN_DIM);
-        });
+        ework[k] = (ExpertWorkItem){gf, gate_exps, up_exps, down_exps,
+                                     top_idx[k], k, s->norm_out, s_expert_downs[k]};
+        pthread_create(&ethreads[k], NULL, expert_worker, &ework[k]);
     }
-
-    dispatch_group_wait(io_group, DISPATCH_TIME_FOREVER);
+    for (int k = 0; k < TOP_K_EXPERTS; k++)
+        pthread_join(ethreads[k], NULL);
 
     for (int k = 0; k < TOP_K_EXPERTS; k++)
         vec_scaled_add(s->moe_out, s_expert_downs[k], top_w[k], HIDDEN_DIM);
