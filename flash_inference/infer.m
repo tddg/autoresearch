@@ -877,6 +877,10 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
 
     // 1. Norm
     rms_norm(s->hidden, (const float*)tdata(gf, norm_w), s->norm_out, HIDDEN_DIM);
+    if (debug_token && L <= 1) {
+        char lb[32]; snprintf(lb, sizeof(lb), "dn_L%d_norm", L);
+        debug_vec(lb, s->norm_out, HIDDEN_DIM);
+    }
 
     // 2. Projections (parallel: QKV and gate can run concurrently)
     {
@@ -901,6 +905,10 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
             dequant_matvec_q8_0(beta_d, norm, beta_out, DN_NUM_V_HEADS, HIDDEN_DIM);
         });
         dispatch_group_wait(pg, DISPATCH_TIME_FOREVER);
+    }
+    if (debug_token && L <= 1) {
+        char lb[32]; snprintf(lb, sizeof(lb), "dn_L%d_qkv", L);
+        debug_vec(lb, s->dn_qkv, DN_QKV_DIM);
     }
 
     // 3. Conv1d step (vectorized: process 4 channels at a time using NEON)
@@ -957,42 +965,29 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
         s->dn_beta[h] = sigmoid_scalar(s->dn_beta[h]);
     }
 
-    // 7. Delta rule state update + output (parallel across v-heads)
+    // 7. Delta rule state update + output (SERIAL - testing thread safety)
     float *S = s->dn_state[L];
-    float *dn_q = q, *dn_k = k, *dn_v = v;
-    float *dn_output = s->dn_output;
-    float *dn_decay = s->dn_decay, *dn_beta = s->dn_beta;
-    {
-        dispatch_group_t dg = dispatch_group_create();
-        dispatch_queue_t dq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-        for (int vh_start = 0; vh_start < DN_NUM_V_HEADS; vh_start += 4) {
-            const int vs = vh_start;
-            dispatch_group_async(dg, dq, ^{
-                for (int vh = vs; vh < vs + 4 && vh < DN_NUM_V_HEADS; vh++) {
-                    int kh_idx = vh / (DN_NUM_V_HEADS / DN_NUM_K_HEADS);
-                    float decay = expf(dn_decay[vh]);
-                    float beta_val = dn_beta[vh];
-                    float *Sh = S + vh * DN_K_DIM * DN_V_DIM;
-                    const float *qh = dn_q + kh_idx * DN_K_DIM;
-                    const float *kh_p = dn_k + kh_idx * DN_K_DIM;
-                    const float *vh_p = dn_v + vh * DN_V_DIM;
-                    float *oh = dn_output + vh * DN_V_DIM;
+    for (int vh = 0; vh < DN_NUM_V_HEADS; vh++) {
+        int kh_idx = vh / (DN_NUM_V_HEADS / DN_NUM_K_HEADS);
+        float decay = expf(s->dn_decay[vh]);
+        float beta_val = s->dn_beta[vh];
+        float *Sh = S + vh * DN_K_DIM * DN_V_DIM;
+        const float *qh = q + kh_idx * DN_K_DIM;
+        const float *kh_p = k + kh_idx * DN_K_DIM;
+        const float *vh_p = v + vh * DN_V_DIM;
+        float *oh = s->dn_output + vh * DN_V_DIM;
 
-                    float retrieved[DN_V_DIM];
-                    cblas_sgemv(CblasRowMajor, CblasTrans, DN_K_DIM, DN_V_DIM,
-                                decay, Sh, DN_V_DIM, kh_p, 1, 0.0f, retrieved, 1);
-                    cblas_sscal(DN_K_DIM * DN_V_DIM, decay, Sh, 1);
-                    float delta[DN_V_DIM];
-                    for (int j = 0; j < DN_V_DIM; j++)
-                        delta[j] = (vh_p[j] - retrieved[j]) * beta_val;
-                    cblas_sger(CblasRowMajor, DN_K_DIM, DN_V_DIM, 1.0f,
-                               kh_p, 1, delta, 1, Sh, DN_V_DIM);
-                    cblas_sgemv(CblasRowMajor, CblasTrans, DN_K_DIM, DN_V_DIM,
-                                1.0f, Sh, DN_V_DIM, qh, 1, 0.0f, oh, 1);
-                }
-            });
-        }
-        dispatch_group_wait(dg, DISPATCH_TIME_FOREVER);
+        float retrieved[DN_V_DIM];
+        cblas_sgemv(CblasRowMajor, CblasTrans, DN_K_DIM, DN_V_DIM,
+                    decay, Sh, DN_V_DIM, kh_p, 1, 0.0f, retrieved, 1);
+        cblas_sscal(DN_K_DIM * DN_V_DIM, decay, Sh, 1);
+        float delta[DN_V_DIM];
+        for (int j = 0; j < DN_V_DIM; j++)
+            delta[j] = (vh_p[j] - retrieved[j]) * beta_val;
+        cblas_sger(CblasRowMajor, DN_K_DIM, DN_V_DIM, 1.0f,
+                   kh_p, 1, delta, 1, Sh, DN_V_DIM);
+        cblas_sgemv(CblasRowMajor, CblasTrans, DN_K_DIM, DN_V_DIM,
+                    1.0f, Sh, DN_V_DIM, qh, 1, 0.0f, oh, 1);
     }
 
     // 8. Gated output: rms_norm(output) * silu(gate)
@@ -1224,7 +1219,15 @@ static void forward_moe(InferState *s, GGUFFile *gf, int L) {
     vec_scaled_add(s->moe_out, s->expert_down, sig, HIDDEN_DIM);
 
     // 6. Residual
+    if (debug_token && L <= 3) {
+        char lbl[32]; snprintf(lbl, sizeof(lbl), "moe_L%d_out", L);
+        debug_vec(lbl, s->moe_out, HIDDEN_DIM);
+    }
     vec_add(s->hidden, s->moe_out, HIDDEN_DIM);
+    if (debug_token && L <= 3) {
+        char lbl[32]; snprintf(lbl, sizeof(lbl), "after_L%d", L);
+        debug_vec(lbl, s->hidden, HIDDEN_DIM);
+    }
     #undef T
 }
 
@@ -1307,7 +1310,7 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
     for (uint32_t i = 1; i < VOCAB_SIZE; i++) {
         if (s->logits[i] > best_val) { best_val = s->logits[i]; best = i; }
     }
-    if (debug_token) fprintf(stderr, "  [sample] token=%u logit=%.4f\n", best, best_val);
+    if (debug_token && L <= 3) fprintf(stderr, "  [sample] token=%u logit=%.4f\n", best, best_val);
     debug_token = 0;
     return best;
 }
