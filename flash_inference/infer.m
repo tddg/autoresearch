@@ -1502,7 +1502,7 @@ int main(int argc, const char *argv[]) {
         for (uint32_t g = 0; g < max_gen; g++) {
             printf("%s", gf->tokens[next]);
             fflush(stdout);
-            if (next == eos || next == 248044) break; // <|im_end|> or <|endoftext|>
+            if (next == eos || next == 248044) { printf(" [EOS:%u]", next); break; }
 
             clock_gettime(CLOCK_MONOTONIC, &ts0);
             next = forward_token(state, gf, mtl, next, pos++);
