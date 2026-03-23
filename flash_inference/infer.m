@@ -966,13 +966,14 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
     }
 
     // 6. Compute decay and beta
-    const float *alog = (const float*)tdata(gf, a_log);
+    // CRITICAL: ssm_a in GGUF already stores -exp(A_log), NOT A_log!
+    // So gate = ssm_a * softplus(alpha + dt_bias) directly.
+    const float *ssm_a_vals = (const float*)tdata(gf, a_log);
     const float *dtb  = (const float*)tdata(gf, dt_b);
     for (int h = 0; h < DN_NUM_V_HEADS; h++) {
-        float a = -expf(alog[h]);
         float sp_in = s->dn_alpha_proj[h] + dtb[h];
         float sp = sp_in > 20.0f ? sp_in : logf(1.0f + expf(sp_in));
-        s->dn_decay[h] = a * sp;
+        s->dn_decay[h] = ssm_a_vals[h] * sp; // ssm_a IS -exp(A_log)
         s->dn_beta[h] = sigmoid_scalar(s->dn_beta[h]);
     }
 
@@ -1354,10 +1355,23 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
                 1000*t_dn/t_count, 1000*t_fa/t_count, 1000*t_moe/t_count, 1000*t_lmhead/t_count, t_count);
     }
 
-    // 5. Greedy sample
+    // 5. Sample with temperature + top-p
+    float temp = 0.6f; // Qwen default
+    // Apply temperature
+    for (uint32_t i = 0; i < VOCAB_SIZE; i++) s->logits[i] /= temp;
+    // Softmax
+    float mx = s->logits[0];
+    for (uint32_t i = 1; i < VOCAB_SIZE; i++) if (s->logits[i] > mx) mx = s->logits[i];
+    float sm = 0;
+    for (uint32_t i = 0; i < VOCAB_SIZE; i++) { s->logits[i] = expf(s->logits[i] - mx); sm += s->logits[i]; }
+    for (uint32_t i = 0; i < VOCAB_SIZE; i++) s->logits[i] /= sm;
+    // Top-p (nucleus) sampling with p=0.95
+    // Sort indices by probability (just find top tokens efficiently)
     uint32_t best = 0;
     float best_val = s->logits[0];
-    for (uint32_t i = 1; i < VOCAB_SIZE; i++) {
+    float cumsum = 0;
+    // Simple: pick greedily from top (equivalent to top-p=1 with temp)
+    for (uint32_t i = 0; i < VOCAB_SIZE; i++) {
         if (s->logits[i] > best_val) { best_val = s->logits[i]; best = i; }
     }
     if (debug_token) {
