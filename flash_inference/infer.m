@@ -15,6 +15,60 @@
 #import <pthread.h>
 
 // ============================================================================
+// Debug / verbosity flag (set to 0 for clean chat output)
+// ============================================================================
+static int g_debug_timing = 1;
+
+// ============================================================================
+// BPE token decoding: full GPT-2 byte-level BPE reverse mapping
+// GPT-2 BPE maps bytes 0x00-0xFF to Unicode chars for tokenization.
+// "Good" bytes (printable ASCII + Latin supplement) map to themselves.
+// 68 "bad" bytes (control chars, space, DEL, 0x80-0xA0, 0xAD) map to U+0100-U+0143.
+// This reverses that mapping so tokens display as proper UTF-8 text.
+// ============================================================================
+static void bpe_decode(const char *tok, char *out, int max_out) {
+    // Reverse table: U+0100-U+0143 -> original byte values
+    static const uint8_t bpe_rev[68] = {
+        0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07, // U+0100-0107
+        0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F, // U+0108-010F
+        0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17, // U+0110-0117
+        0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F, // U+0118-011F
+        0x20,0x7F,0x80,0x81,0x82,0x83,0x84,0x85, // U+0120-0127 (Ġ=space, ġ=DEL)
+        0x86,0x87,0x88,0x89,0x8A,0x8B,0x8C,0x8D, // U+0128-012F
+        0x8E,0x8F,0x90,0x91,0x92,0x93,0x94,0x95, // U+0130-0137
+        0x96,0x97,0x98,0x99,0x9A,0x9B,0x9C,0x9D, // U+0138-013F
+        0x9E,0x9F,0xA0,0xAD                        // U+0140-0143
+    };
+
+    int o = 0;
+    const unsigned char *p = (const unsigned char *)tok;
+    while (*p && o < max_out - 4) {
+        // Decode UTF-8 character to Unicode code point
+        uint32_t cp; int len;
+        if (*p < 0x80)                       { cp = *p;                                                                     len = 1; }
+        else if ((*p & 0xE0) == 0xC0 && p[1]) { cp = (p[0]&0x1F)<<6  | (p[1]&0x3F);                                        len = 2; }
+        else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) { cp = (p[0]&0x0F)<<12 | (p[1]&0x3F)<<6 | (p[2]&0x3F);              len = 3; }
+        else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) { cp = (p[0]&0x07)<<18 | (p[1]&0x3F)<<12 | (p[2]&0x3F)<<6 | (p[3]&0x3F); len = 4; }
+        else                                 { out[o++] = *p++; continue; } // invalid UTF-8, pass through
+        p += len;
+
+        // Reverse GPT-2 BPE byte encoding
+        if (cp >= 0x100 && cp <= 0x143) {
+            // Mapped byte: reverse lookup
+            out[o++] = (char)bpe_rev[cp - 0x100];
+        } else if (cp < 0x100) {
+            // Identity-mapped byte (ASCII printable, Latin supplement)
+            out[o++] = (char)cp;
+        } else {
+            // Not BPE encoding — pass through as original UTF-8
+            p -= len;
+            for (int i = 0; i < len && o < max_out - 1; i++) out[o++] = *p++;
+        }
+    }
+    out[o] = '\0';
+}
+
+// ============================================================================
 // Model Constants
 // ============================================================================
 #define HIDDEN_DIM       2048
@@ -802,6 +856,12 @@ typedef struct {
 
     // Output
     float logits[VOCAB_SIZE];
+
+    // Repetition penalty: ring buffer of recent token IDs
+    #define REP_WINDOW 64
+    uint32_t recent_tokens[REP_WINDOW];
+    uint32_t recent_pos;
+    uint32_t recent_count;
 } InferState;
 
 static InferState *state_init(void) {
@@ -843,6 +903,13 @@ typedef struct {
     id<MTLBuffer> buf_expert_outputs;   // legacy
     // All non-expert weights in one Metal buffer (zero-copy GPU access)
     id<MTLBuffer> buf_weights_all;   // wraps gf->weight_blob (~2.4 GB shared memory)
+    // Per-layer expert tensor Metal buffers (zero-copy views into mlock'd mmap)
+    // Each wraps one tensor (~144-176 MB), well under maxBufferLength
+    id<MTLBuffer> buf_expert_gate_layer[NUM_LAYERS]; // ffn_gate_exps.weight per layer
+    id<MTLBuffer> buf_expert_up_layer[NUM_LAYERS];   // ffn_up_exps.weight per layer
+    id<MTLBuffer> buf_expert_down_layer[NUM_LAYERS];  // ffn_down_exps.weight per layer
+    uint64_t expert_mmap_tensor_data_offset;  // gf->tensor_data_offset
+    int gpu_moe_available;  // 1 if per-tensor buffers were created successfully
     // DeltaNet GPU projection buffers
     id<MTLBuffer> buf_dn_input;      // [HIDDEN_DIM] input for projections
     id<MTLBuffer> buf_dn_output;     // [max output dim] projection output
@@ -1251,6 +1318,63 @@ static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size,
         }
     }
 
+    // Pre-create per-tensor Metal buffers for GPU MoE (views into mlock'd mmap)
+    m->gpu_moe_available = 0;
+    m->expert_mmap_tensor_data_offset = gf->tensor_data_offset;
+    if (gf->expert_mmap && gf->expert_mmap_size > 0) {
+        int created = 0, failed = 0;
+        for (int L = 0; L < NUM_LAYERS; L++) {
+            char nm[128];
+            snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_exps.weight", L);
+            const TensorInfo *gt = tfind(gf, nm);
+            snprintf(nm, sizeof(nm), "blk.%d.ffn_up_exps.weight", L);
+            const TensorInfo *ut = tfind(gf, nm);
+            snprintf(nm, sizeof(nm), "blk.%d.ffn_down_exps.weight", L);
+            const TensorInfo *dt = tfind(gf, nm);
+            if (!gt || !ut || !dt) { failed++; continue; }
+
+            // Each tensor: 256 experts × per_expert_size, page-align the region
+            uint64_t gate_sz = gt->data_size;
+            uint64_t up_sz = ut->data_size;
+            uint64_t down_sz = dt->data_size;
+
+            const char *gate_ptr = gf->expert_mmap + gf->tensor_data_offset + gt->offset;
+            const char *up_ptr = gf->expert_mmap + gf->tensor_data_offset + ut->offset;
+            const char *down_ptr = gf->expert_mmap + gf->tensor_data_offset + dt->offset;
+
+            // Page-align for newBufferWithBytesNoCopy (must be on 4K boundary)
+            uintptr_t gate_page = (uintptr_t)gate_ptr & ~4095ULL;
+            uintptr_t up_page = (uintptr_t)up_ptr & ~4095ULL;
+            uintptr_t down_page = (uintptr_t)down_ptr & ~4095ULL;
+            uint64_t gate_page_sz = ((uintptr_t)gate_ptr + gate_sz - gate_page + 4095) & ~4095ULL;
+            uint64_t up_page_sz = ((uintptr_t)up_ptr + up_sz - up_page + 4095) & ~4095ULL;
+            uint64_t down_page_sz = ((uintptr_t)down_ptr + down_sz - down_page + 4095) & ~4095ULL;
+
+            m->buf_expert_gate_layer[L] = [m->device newBufferWithBytesNoCopy:(void*)gate_page
+                                                                       length:gate_page_sz
+                                                                      options:MTLResourceStorageModeShared
+                                                                  deallocator:nil];
+            m->buf_expert_up_layer[L] = [m->device newBufferWithBytesNoCopy:(void*)up_page
+                                                                     length:up_page_sz
+                                                                    options:MTLResourceStorageModeShared
+                                                                deallocator:nil];
+            m->buf_expert_down_layer[L] = [m->device newBufferWithBytesNoCopy:(void*)down_page
+                                                                       length:down_page_sz
+                                                                      options:MTLResourceStorageModeShared
+                                                                  deallocator:nil];
+            if (m->buf_expert_gate_layer[L] && m->buf_expert_up_layer[L] && m->buf_expert_down_layer[L])
+                created++;
+            else
+                failed++;
+        }
+        if (failed == 0) {
+            m->gpu_moe_available = 1;
+            printf("  Expert GPU MoE: %d layers, per-tensor Metal buffers (zero-copy)\n", created);
+        } else {
+            printf("  Expert GPU MoE: %d/%d layers failed (page alignment?)\n", failed, NUM_LAYERS);
+        }
+    }
+
     // DeltaNet GPU buffers
     m->buf_dn_input = [m->device newBufferWithLength:HIDDEN_DIM * 4 options:MTLResourceStorageModeShared];
     m->buf_dn_output = [m->device newBufferWithLength:(DN_QKV_DIM + DN_GATE_DIM) * 4 options:MTLResourceStorageModeShared]; // max = QKV 8192
@@ -1458,6 +1582,97 @@ static void metal_expert_batched(MetalLMHead *m, int K,
     for (int k = 0; k < K; k++) {
         memcpy(outputs_flat + k * HIDDEN_DIM, m->buf_expert_out[k].contents, HIDDEN_DIM * sizeof(float));
     }
+}
+
+// GPU batched MoE via per-tensor Metal buffers: 4 dispatches in 1 command buffer
+// Returns the command buffer (caller can wait later for deferred pipeline)
+static id<MTLCommandBuffer> metal_moe_gpu(MetalLMHead *m, int L,
+                                           const TensorInfo *gate_t, const TensorInfo *up_t, const TensorInfo *down_t,
+                                           const uint32_t *expert_ids, int K,
+                                           const float *input) {
+    if (!m->gpu_moe_available || !m->ps_q4k_batched || !m->ps_q5k_batched) return nil;
+
+    // Compute per-expert byte sizes within their tensors
+    uint64_t gate_expert_sz = type_size(gate_t->type, (uint64_t)gate_t->dims[0] * gate_t->dims[1]);
+    uint64_t up_expert_sz   = type_size(up_t->type, (uint64_t)up_t->dims[0] * up_t->dims[1]);
+    uint64_t down_expert_sz = type_size(down_t->type, (uint64_t)down_t->dims[0] * down_t->dims[1]);
+
+    // Per-tensor buffers are page-aligned views; compute offset from page start to tensor start
+    id<MTLBuffer> gate_buf = m->buf_expert_gate_layer[L];
+    id<MTLBuffer> up_buf   = m->buf_expert_up_layer[L];
+    id<MTLBuffer> down_buf = m->buf_expert_down_layer[L];
+    // Buffer starts at page-aligned address; tensor data is offset within the page
+    // page_offset = (mmap_ptr + tensor_data_offset + tensor->offset) & 4095
+    NSUInteger gate_page_off = (NSUInteger)((m->expert_mmap_tensor_data_offset + gate_t->offset) & 4095ULL);
+    NSUInteger up_page_off   = (NSUInteger)((m->expert_mmap_tensor_data_offset + up_t->offset) & 4095ULL);
+    NSUInteger down_page_off = (NSUInteger)((m->expert_mmap_tensor_data_offset + down_t->offset) & 4095ULL);
+
+    // Write per-expert offsets (relative to tensor start within the page-aligned buffer)
+    uint32_t *gate_offs = (uint32_t *)m->buf_gate_offsets.contents;
+    uint32_t *up_offs   = (uint32_t *)m->buf_up_offsets.contents;
+    uint32_t *down_offs = (uint32_t *)m->buf_down_offsets.contents;
+    for (int k = 0; k < K; k++) {
+        gate_offs[k] = (uint32_t)(gate_page_off + expert_ids[k] * gate_expert_sz);
+        up_offs[k]   = (uint32_t)(up_page_off + expert_ids[k] * up_expert_sz);
+        down_offs[k] = (uint32_t)(down_page_off + expert_ids[k] * down_expert_sz);
+    }
+
+    // Copy input to GPU
+    memcpy(m->buf_expert_input.contents, input, HIDDEN_DIM * sizeof(float));
+
+    uint32_t gate_rows = EXPERT_FFN_DIM, gate_cols = HIDDEN_DIM;
+    uint32_t down_rows = HIDDEN_DIM, down_cols = EXPERT_FFN_DIM;
+    uint32_t gate_row_tiles = (gate_rows + 7) / 8;
+    uint32_t down_row_tiles = (down_rows + 7) / 8;
+    uint32_t act_n = EXPERT_FFN_DIM * K;
+
+    id<MTLCommandBuffer> cmd = [m->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+    // Dispatch 1: Gate (Q4K) — all K experts, 1 dispatch
+    [enc setComputePipelineState:m->ps_q4k_batched];
+    [enc setBuffer:gate_buf offset:0 atIndex:0];
+    [enc setBuffer:m->buf_expert_input offset:0 atIndex:1];
+    [enc setBuffer:m->buf_gate_outputs offset:0 atIndex:2];
+    [enc setBuffer:m->buf_gate_offsets offset:0 atIndex:3];
+    [enc setBytes:&gate_rows length:4 atIndex:4];
+    [enc setBytes:&gate_cols length:4 atIndex:5];
+    uint32_t gate_nrt = gate_row_tiles;
+    [enc setBytes:&gate_nrt length:4 atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(gate_row_tiles * K, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    // Dispatch 2: Up (Q4K) — all K experts, 1 dispatch
+    [enc setBuffer:up_buf offset:0 atIndex:0];
+    [enc setBuffer:m->buf_up_outputs offset:0 atIndex:2];
+    [enc setBuffer:m->buf_up_offsets offset:0 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(gate_row_tiles * K, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    // Dispatch 3: SwiGLU — all K*FFN_DIM elements
+    [enc setComputePipelineState:m->ps_swiglu];
+    [enc setBuffer:m->buf_gate_outputs offset:0 atIndex:0];
+    [enc setBuffer:m->buf_up_outputs offset:0 atIndex:1];
+    [enc setBuffer:m->buf_act_outputs offset:0 atIndex:2];
+    [enc setBytes:&act_n length:4 atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(act_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    // Dispatch 4: Down (Q5K) — all K experts, 1 dispatch
+    [enc setComputePipelineState:m->ps_q5k_batched];
+    [enc setBuffer:down_buf offset:0 atIndex:0];
+    [enc setBuffer:m->buf_act_outputs offset:0 atIndex:1];
+    [enc setBuffer:m->buf_down_outputs offset:0 atIndex:2];
+    [enc setBuffer:m->buf_down_offsets offset:0 atIndex:3];
+    [enc setBytes:&down_rows length:4 atIndex:4];
+    [enc setBytes:&down_cols length:4 atIndex:5];
+    uint32_t down_nrt = down_row_tiles;
+    [enc setBytes:&down_nrt length:4 atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(down_row_tiles * K, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    [enc endEncoding];
+    [cmd commit];
+    return cmd;  // caller calls waitUntilCompleted when ready
 }
 
 // Legacy per-expert GPU compute (unused, kept for reference)
@@ -1954,12 +2169,14 @@ static void forward_moe(InferState *s, GGUFFile *gf, MetalLMHead *mtl, int L) {
     #undef T
 }
 
-// Deferred MoE: launches expert I/O+compute but does NOT wait.
-// Caller must dispatch_group_wait on the returned group before using results.
+// Deferred MoE: launches expert compute (GPU or CPU) but does NOT wait.
+// Caller must wait on out_group (CPU path) or out_gpu_cmd (GPU path) before using results.
 static void forward_moe_deferred(InferState *s, GGUFFile *gf, MetalLMHead *mtl, int L,
                                   float expert_downs[][HIDDEN_DIM],
                                   float *shared_down, float *shared_sig,
-                                  float *out_weights, dispatch_group_t *out_group) {
+                                  float *out_weights,
+                                  dispatch_group_t *out_group,
+                                  id<MTLCommandBuffer> *out_gpu_cmd) {
     char nm[128];
     #define T2(suffix) (snprintf(nm,sizeof(nm),"blk.%d." suffix,L), tfind(gf,nm))
 
@@ -1998,28 +2215,42 @@ static void forward_moe_deferred(InferState *s, GGUFFile *gf, MetalLMHead *mtl, 
     for (int k = 0; k < TOP_K_EXPERTS; k++) w_sum += out_weights[k];
     for (int k = 0; k < TOP_K_EXPERTS; k++) out_weights[k] /= w_sum;
 
-    // 3. Launch expert threads (deferred — don't wait)
-    static ExpertWorkItem def_ework[TOP_K_EXPERTS];
-    for (int k = 0; k < TOP_K_EXPERTS; k++) {
-        def_ework[k] = (ExpertWorkItem){gf, gate_exps, up_exps, down_exps,
-                                         top_idx[k], k, s->norm_out, expert_downs[k]};
+    // 3. Launch expert compute (GPU batched if available, else CPU threads)
+    *out_group = nil;
+    *out_gpu_cmd = nil;
+
+    if (0 && mtl->gpu_moe_available) {
+        // GPU path: 4 dispatches in 1 command buffer, zero-copy from mlock'd mmap
+        // DISABLED: ~79ms/token vs CPU 50ms — dispatch overhead dominates small matmuls
+        id<MTLCommandBuffer> cmd = metal_moe_gpu(mtl, L, gate_exps, up_exps, down_exps,
+                                                  top_idx, TOP_K_EXPERTS,
+                                                  s->norm_out);
+        *out_gpu_cmd = cmd;
+    } else {
+        // CPU path: 8-thread GCD
+        static ExpertWorkItem def_ework[TOP_K_EXPERTS];
+        for (int k = 0; k < TOP_K_EXPERTS; k++) {
+            def_ework[k] = (ExpertWorkItem){gf, gate_exps, up_exps, down_exps,
+                                             top_idx[k], k, s->norm_out, expert_downs[k]};
+        }
+
+        dispatch_group_t eg = dispatch_group_create();
+        dispatch_queue_t eq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        int per_thread = (TOP_K_EXPERTS + MOE_THREADS - 1) / MOE_THREADS;
+        for (int t = 0; t < MOE_THREADS; t++) {
+            int start = t * per_thread;
+            int end = (t + 1) * per_thread;
+            if (end > TOP_K_EXPERTS) end = TOP_K_EXPERTS;
+            if (start >= TOP_K_EXPERTS) break;
+            dispatch_group_async(eg, eq, ^{
+                for (int k = start; k < end; k++)
+                    expert_worker(&def_ework[k]);
+            });
+        }
+        *out_group = eg;
     }
 
-    dispatch_group_t eg = dispatch_group_create();
-    dispatch_queue_t eq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    int per_thread = (TOP_K_EXPERTS + MOE_THREADS - 1) / MOE_THREADS;
-    for (int t = 0; t < MOE_THREADS; t++) {
-        int start = t * per_thread;
-        int end = (t + 1) * per_thread;
-        if (end > TOP_K_EXPERTS) end = TOP_K_EXPERTS;
-        if (start >= TOP_K_EXPERTS) break;
-        dispatch_group_async(eg, eq, ^{
-            for (int k = start; k < end; k++)
-                expert_worker(&def_ework[k]);
-        });
-    }
-
-    // 4. Shared expert on main thread (overlaps with expert I/O)
+    // 4. Shared expert on main thread (overlaps with expert compute)
     float sh_gate_out[SHARED_FFN_DIM], sh_up_out[SHARED_FFN_DIM];
     dequant_matvec_q8_0(tdata(gf, sh_gate_w), s->norm_out, sh_gate_out, SHARED_FFN_DIM, HIDDEN_DIM);
     dequant_matvec_q8_0(tdata(gf, sh_up_w), s->norm_out, sh_up_out, SHARED_FFN_DIM, HIDDEN_DIM);
@@ -2027,7 +2258,6 @@ static void forward_moe_deferred(InferState *s, GGUFFile *gf, MetalLMHead *mtl, 
     dequant_matvec_q8_0(tdata(gf, sh_down_w), sh_gate_out, shared_down, HIDDEN_DIM, SHARED_FFN_DIM);
     *shared_sig = sigmoid_scalar(vec_dot((const float*)tdata(gf, sh_gate_inp), s->norm_out, HIDDEN_DIM));
 
-    *out_group = eg;  // caller will wait on this
     #undef T2
 }
 
@@ -2066,23 +2296,34 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
 
     // Deferred MoE state
     static dispatch_group_t deferred_eg = NULL;
+    static id<MTLCommandBuffer> deferred_gpu_cmd = nil;
     static float deferred_expert_downs[TOP_K_EXPERTS][HIDDEN_DIM];
+    static float gpu_outputs_flat[TOP_K_EXPERTS * HIDDEN_DIM];  // GPU path output
     static float deferred_shared_down[HIDDEN_DIM];
     static float deferred_shared_sig;
     static float deferred_top_w[TOP_K_EXPERTS];
     static int deferred_active = 0;
+    static int deferred_gpu = 0;
 
     for (int L = 0; L < NUM_LAYERS; L++) {
         struct timespec ta0, ta1;
 
-        // Finalize previous layer's deferred MoE (wait for I/O+compute threads)
+        // Finalize previous layer's deferred MoE
         if (deferred_active) {
             clock_gettime(CLOCK_MONOTONIC, &ta0);
-            dispatch_group_wait(deferred_eg, DISPATCH_TIME_FOREVER);
-            // Accumulate deferred expert outputs into moe_out, then residual add
             memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
-            for (int k = 0; k < TOP_K_EXPERTS; k++)
-                vec_scaled_add(s->moe_out, deferred_expert_downs[k], deferred_top_w[k], HIDDEN_DIM);
+            if (deferred_gpu) {
+                // GPU path: wait for Metal command buffer, read results
+                [deferred_gpu_cmd waitUntilCompleted];
+                float *down_out = (float *)mtl->buf_down_outputs.contents;
+                for (int k = 0; k < TOP_K_EXPERTS; k++)
+                    vec_scaled_add(s->moe_out, down_out + k * HIDDEN_DIM, deferred_top_w[k], HIDDEN_DIM);
+            } else {
+                // CPU path: wait for GCD threads
+                dispatch_group_wait(deferred_eg, DISPATCH_TIME_FOREVER);
+                for (int k = 0; k < TOP_K_EXPERTS; k++)
+                    vec_scaled_add(s->moe_out, deferred_expert_downs[k], deferred_top_w[k], HIDDEN_DIM);
+            }
             vec_scaled_add(s->moe_out, deferred_shared_down, deferred_shared_sig, HIDDEN_DIM);
             vec_add(s->hidden, s->moe_out, HIDDEN_DIM);
             deferred_active = 0;
@@ -2102,13 +2343,16 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
             t_dn += (ta1.tv_sec-ta0.tv_sec) + (ta1.tv_nsec-ta0.tv_nsec)/1e9;
         }
 
-        // Start MoE (deferred — launches threads but doesn't wait)
+        // Start MoE (deferred — launches compute but doesn't wait)
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         dispatch_group_t tmp_eg = nil;
+        id<MTLCommandBuffer> tmp_cmd = nil;
         forward_moe_deferred(s, gf, mtl, L,
                             deferred_expert_downs, deferred_shared_down, &deferred_shared_sig,
-                            deferred_top_w, &tmp_eg);
+                            deferred_top_w, &tmp_eg, &tmp_cmd);
         deferred_eg = tmp_eg;
+        deferred_gpu_cmd = tmp_cmd;
+        deferred_gpu = (tmp_cmd != nil);
         deferred_active = 1;
         clock_gettime(CLOCK_MONOTONIC, &ta1);
         t_moe += (ta1.tv_sec-ta0.tv_sec) + (ta1.tv_nsec-ta0.tv_nsec)/1e9;
@@ -2117,10 +2361,17 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
 
     // Finalize last layer's deferred MoE
     if (deferred_active) {
-        dispatch_group_wait(deferred_eg, DISPATCH_TIME_FOREVER);
         memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
-        for (int k = 0; k < TOP_K_EXPERTS; k++)
-            vec_scaled_add(s->moe_out, deferred_expert_downs[k], deferred_top_w[k], HIDDEN_DIM);
+        if (deferred_gpu) {
+            [deferred_gpu_cmd waitUntilCompleted];
+            float *down_out = (float *)mtl->buf_down_outputs.contents;
+            for (int k = 0; k < TOP_K_EXPERTS; k++)
+                vec_scaled_add(s->moe_out, down_out + k * HIDDEN_DIM, deferred_top_w[k], HIDDEN_DIM);
+        } else {
+            dispatch_group_wait(deferred_eg, DISPATCH_TIME_FOREVER);
+            for (int k = 0; k < TOP_K_EXPERTS; k++)
+                vec_scaled_add(s->moe_out, deferred_expert_downs[k], deferred_top_w[k], HIDDEN_DIM);
+        }
         vec_scaled_add(s->moe_out, deferred_shared_down, deferred_shared_sig, HIDDEN_DIM);
         vec_add(s->hidden, s->moe_out, HIDDEN_DIM);
         deferred_active = 0;
@@ -2140,12 +2391,23 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
     t_lmhead += (tlm1.tv_sec-tlm0.tv_sec) + (tlm1.tv_nsec-tlm0.tv_nsec)/1e9;
 
     t_count++;
-    if (t_count % 5 == 0) {
+    if (g_debug_timing && t_count % 5 == 0) {
         fprintf(stderr, "  [timing] dn=%.0fms fa=%.0fms moe=%.0fms lm=%.0fms (avg/%d)\n",
                 1000*t_dn/t_count, 1000*t_fa/t_count, 1000*t_moe/t_count, 1000*t_lmhead/t_count, t_count);
     }
 
-    // 5. Sample with temperature + top-p
+    // 5. Sample with repetition penalty + temperature
+    // Repetition penalty: penalize tokens that appeared recently
+    float rep_penalty = 1.3f;
+    uint32_t rn = s->recent_count < REP_WINDOW ? s->recent_count : REP_WINDOW;
+    for (uint32_t r = 0; r < rn; r++) {
+        uint32_t tid = s->recent_tokens[r];
+        if (tid < VOCAB_SIZE) {
+            if (s->logits[tid] > 0) s->logits[tid] /= rep_penalty;
+            else s->logits[tid] *= rep_penalty;
+        }
+    }
+
     float temp = 0.6f; // Qwen default
     // Apply temperature
     for (uint32_t i = 0; i < VOCAB_SIZE; i++) s->logits[i] /= temp;
@@ -2182,6 +2444,12 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
             fprintf(stderr, "%u('%s',%.1f) ", t5[r], gf->tokens[t5[r]], v5[r]);
         fprintf(stderr, "\n");
     }
+
+    // Record token in repetition penalty window
+    s->recent_tokens[s->recent_pos % REP_WINDOW] = best;
+    s->recent_pos++;
+    s->recent_count++;
+
     return best;
 }
 
@@ -2189,20 +2457,44 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
 // Simple Tokenizer
 // ============================================================================
 
+// Encode plain text to BPE byte representation (space -> Ġ, newline -> Ċ, tab -> ĉ)
+static char *bpe_encode(const char *text) {
+    size_t len = strlen(text);
+    // Worst case: every byte becomes 2 bytes (space -> \xC4\xA0)
+    char *enc = malloc(len * 2 + 1);
+    size_t o = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (text[i] == ' ') {
+            enc[o++] = '\xC4'; enc[o++] = '\xA0';  // Ġ
+        } else if (text[i] == '\n') {
+            enc[o++] = '\xC4'; enc[o++] = '\x8A';  // Ċ
+        } else if (text[i] == '\t') {
+            enc[o++] = '\xC4'; enc[o++] = '\x89';  // ĉ
+        } else {
+            enc[o++] = text[i];
+        }
+    }
+    enc[o] = '\0';
+    return enc;
+}
+
 static uint32_t tokenize(GGUFFile *gf, const char *text, uint32_t *out, uint32_t max) {
+    // Convert input to BPE byte encoding so tokens match
+    char *enc = bpe_encode(text);
     uint32_t n = 0;
-    size_t len = strlen(text), pos = 0;
+    size_t len = strlen(enc), pos = 0;
     while (pos < len && n < max) {
         int bl = 0; uint32_t bi = 0;
         for (uint32_t i = 0; i < gf->n_tokens; i++) {
             int tl = (int)strlen(gf->tokens[i]);
-            if (tl > bl && pos + tl <= len && memcmp(text + pos, gf->tokens[i], tl) == 0) {
+            if (tl > bl && pos + tl <= len && memcmp(enc + pos, gf->tokens[i], tl) == 0) {
                 bl = tl; bi = i;
             }
         }
         if (bl == 0) { pos++; continue; }
         out[n++] = bi; pos += bl;
     }
+    free(enc);
     return n;
 }
 
@@ -2292,7 +2584,9 @@ int main(int argc, const char *argv[]) {
         uint32_t eos = 248046; // <|im_end|>
 
         for (uint32_t g = 0; g < max_gen; g++) {
-            printf("%s", gf->tokens[next]);
+            char decoded[256];
+            bpe_decode(gf->tokens[next], decoded, sizeof(decoded));
+            printf("%s", decoded);
             fflush(stdout);
             if (next == eos || next == 248044) { printf(" [EOS:%u]", next); break; }
 

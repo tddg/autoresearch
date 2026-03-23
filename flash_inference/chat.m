@@ -49,6 +49,7 @@ static ChatTurn g_history[MAX_TURNS];
 static int g_num_turns = 0;
 static int g_total_tokens_generated = 0;
 static double g_total_gen_time = 0;
+static int g_think_enabled = 0;  // default: no thinking (faster for chat)
 
 // ============================================================================
 // Tokenize a chat conversation into token IDs
@@ -77,12 +78,21 @@ static uint32_t build_chat_tokens(GGUFFile *gf, uint32_t *tokens, uint32_t max_t
         tokens[n++] = 198;    // \n
     }
 
-    // Generation prompt: <|im_start|>assistant\n<think>\n
+    // Generation prompt: <|im_start|>assistant\n
     tokens[n++] = 248045;  // <|im_start|>
     tokens[n++] = 74455;  // assistant
     tokens[n++] = 198;    // \n
-    tokens[n++] = 248068; // <think>
-    tokens[n++] = 198;    // \n
+    if (g_think_enabled) {
+        // Thinking mode: <think>\n — model will think then respond
+        tokens[n++] = 248068; // <think>
+        tokens[n++] = 198;    // \n
+    } else {
+        // No-think mode: <think>\n</think>\n — skip thinking, respond directly
+        tokens[n++] = 248068; // <think>
+        tokens[n++] = 198;    // \n
+        tokens[n++] = 248069; // </think>
+        tokens[n++] = 198;    // \n
+    }
 
     return n;
 }
@@ -95,6 +105,8 @@ static void print_banner(void) {
     printf("\n");
     printf(C_BOLD C_BLUE "  Flash Inference Chat" C_RESET "\n");
     printf(C_DIM "  Qwen3.5-35B-A3B · Q4_K_M · M1 Pro 32GB" C_RESET "\n");
+    printf(C_DIM "  Thinking: %s (/think to toggle)" C_RESET "\n",
+           g_think_enabled ? "ON" : "OFF");
     printf(C_DIM "  Type /help for commands, /quit to exit" C_RESET "\n");
     printf("\n");
 }
@@ -104,6 +116,8 @@ static void print_help(void) {
     printf("  /quit    — exit chat\n");
     printf("  /clear   — clear conversation history\n");
     printf("  /stats   — show performance statistics\n");
+    printf("  /think   — toggle thinking mode (currently %s)\n",
+           g_think_enabled ? "ON" : "OFF");
     printf("  /system  — set system prompt (e.g., /system You are helpful)\n");
     printf("  /help    — show this help\n");
     printf("\n");
@@ -113,6 +127,9 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         const char *model_path = "/Users/Yue/.cache/llmfit/models/Qwen3.5-35B-A3B-Q4_K_M.gguf";
         if (argc > 1) model_path = argv[1];
+
+        // Disable debug timing for clean chat output
+        g_debug_timing = 0;
 
         // Load model
         printf(C_DIM "Loading model..." C_RESET "\n");
@@ -134,7 +151,7 @@ int main(int argc, const char *argv[]) {
         print_banner();
 
         // Default system prompt
-        g_history[0] = (ChatTurn){.content = strdup("You are a helpful assistant.")};
+        g_history[0] = (ChatTurn){.content = strdup("You are a concise assistant. Answer directly.\nDo not produce hidden reasoning or step-by-step thinking.\nFor simple factual questions, reply in 1-3 sentences.")};
         strcpy(g_history[0].role, "system");
         g_num_turns = 1;
 
@@ -181,6 +198,13 @@ int main(int argc, const char *argv[]) {
                 continue;
             }
 
+            if (strcmp(input, "/think") == 0) {
+                g_think_enabled = !g_think_enabled;
+                printf(C_DIM "Thinking: %s" C_RESET "\n\n",
+                       g_think_enabled ? "ON" : "OFF");
+                continue;
+            }
+
             if (strncmp(input, "/system ", 8) == 0) {
                 free(g_history[0].content);
                 g_history[0].content = strdup(input + 8);
@@ -217,7 +241,7 @@ int main(int argc, const char *argv[]) {
             uint32_t pos = n_tok;
             uint32_t gen_count = 0;
             double gen_time = 0;
-            int in_think = 1;  // start in thinking mode
+            int in_think = g_think_enabled ? 1 : 0;
             int think_shown = 0;
             char response_buf[65536] = {0};
             int resp_len = 0;
@@ -227,29 +251,39 @@ int main(int argc, const char *argv[]) {
                 // Check for special tokens
                 if (next == 248046 || next == 248044) break;  // <|im_end|> or <|endoftext|>
 
-                const char *tok_str = gf->tokens[next];
-
-                // Handle think/response transition
+                // Handle </think> — transition to response
                 if (next == 248069) {  // </think>
                     in_think = 0;
-                    if (think_shown) printf(C_RESET);
-                    // Don't print </think> tag
-                } else if (in_think) {
-                    // Show thinking in dim gray
+                    if (think_shown) printf(C_RESET "\n");
+                    // Generate next token (skip printing </think>)
+                    struct timespec t0, t1;
+                    clock_gettime(CLOCK_MONOTONIC, &t0);
+                    next = forward_token(state, gf, mtl, next, pos++);
+                    clock_gettime(CLOCK_MONOTONIC, &t1);
+                    gen_time += (t1.tv_sec-t0.tv_sec) + (t1.tv_nsec-t0.tv_nsec)/1e9;
+                    gen_count++;
+                    continue;
+                }
+
+                // Decode BPE token to readable text
+                char tok_decoded[256];
+                bpe_decode(gf->tokens[next], tok_decoded, sizeof(tok_decoded));
+
+                if (in_think) {
+                    // Thinking: show in dim gray
                     if (!think_shown) {
                         printf(C_DIM C_GRAY);
                         think_shown = 1;
                     }
-                    printf("%s", tok_str);
+                    printf("%s", tok_decoded);
                     fflush(stdout);
                 } else {
-                    // Response text — collect and display
-                    printf("%s", tok_str);
+                    // Response: display and collect
+                    printf("%s", tok_decoded);
                     fflush(stdout);
-                    // Collect response text
-                    int tl = strlen(tok_str);
+                    int tl = strlen(tok_decoded);
                     if (resp_len + tl < (int)sizeof(response_buf) - 1) {
-                        memcpy(response_buf + resp_len, tok_str, tl);
+                        memcpy(response_buf + resp_len, tok_decoded, tl);
                         resp_len += tl;
                     }
                 }
