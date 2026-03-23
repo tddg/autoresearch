@@ -3,18 +3,21 @@ CFLAGS = -O3 -flto -fobjc-arc -Wall -Wno-unused-variable -DACCELERATE_NEW_LAPACK
 FRAMEWORKS = -framework Foundation -framework Accelerate -framework Metal
 LDFLAGS = $(FRAMEWORKS) -lm
 
-TARGET = flash_infer
-SRC = infer.m
+.PHONY: all clean run chat
 
-.PHONY: all clean run
+all: flash_infer
 
-all: $(TARGET)
+flash_infer: infer.m
+	$(CC) $(CFLAGS) infer.m -o flash_infer $(LDFLAGS)
 
-$(TARGET): $(SRC)
-	$(CC) $(CFLAGS) $(SRC) -o $(TARGET) $(LDFLAGS)
+flash_chat: chat.m infer.m
+	$(CC) $(CFLAGS) -DCHAT_MODE chat.m -o flash_chat $(LDFLAGS)
 
-run: $(TARGET)
-	./$(TARGET)
+chat: flash_chat
+	./flash_chat
+
+run: flash_infer
+	./flash_infer
 
 clean:
-	rm -f $(TARGET)
+	rm -f flash_infer flash_chat

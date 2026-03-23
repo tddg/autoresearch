@@ -2210,6 +2210,7 @@ static uint32_t tokenize(GGUFFile *gf, const char *text, uint32_t *out, uint32_t
 // Main
 // ============================================================================
 
+#ifndef CHAT_MODE
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         const char *model_path = "/Users/Yue/.cache/llmfit/models/Qwen3.5-35B-A3B-Q4_K_M.gguf";
@@ -2312,3 +2313,4 @@ int main(int argc, const char *argv[]) {
         return 0;
     }
 }
+#endif // CHAT_MODE
