@@ -1049,56 +1049,35 @@ static void forward_moe(InferState *s, GGUFFile *gf, int L) {
     for (int k = 0; k < TOP_K_EXPERTS; k++) w_sum += top_w[k];
     for (int k = 0; k < TOP_K_EXPERTS; k++) top_w[k] /= w_sum;
 
-    // 4. Process experts with GCD parallel I/O
+    // 4. Process all experts in one parallel pass: pread + compute per expert
     memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
+    static float s_expert_downs[TOP_K_EXPERTS][HIDDEN_DIM];
+    const float *norm_ptr = s->norm_out;
 
-    // Parallel pread all gate+up weights using GCD
     dispatch_group_t io_group = dispatch_group_create();
     dispatch_queue_t io_queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     for (int k = 0; k < TOP_K_EXPERTS; k++) {
         const int kk = k;
         const uint32_t eid = top_idx[k];
         dispatch_group_async(io_group, io_queue, ^{
+            // Read gate + up from SSD
             pread_expert(gf, gate_exps, eid, gf->expert_gate_bufs[kk]);
             pread_expert(gf, up_exps, eid, gf->expert_up_bufs[kk]);
-        });
-    }
-    dispatch_group_wait(io_group, DISPATCH_TIME_FOREVER);
-
-    // Parallel compute gate*up for all 8 experts using GCD
-    // Use static buffers to avoid block capture issues with arrays
-    static float s_expert_inter[TOP_K_EXPERTS][EXPERT_FFN_DIM];
-    static float s_expert_downs[TOP_K_EXPERTS][HIDDEN_DIM];
-    const float *norm_ptr = s->norm_out; // capture pointer, not array
-
-    for (int k = 0; k < TOP_K_EXPERTS; k++) {
-        const int kk = k;
-        dispatch_group_async(io_group, io_queue, ^{
+            // Compute gate * up
             float gate_out[EXPERT_FFN_DIM], up_out[EXPERT_FFN_DIM];
             dequant_matvec_q4_k(gf->expert_gate_bufs[kk], norm_ptr, gate_out, EXPERT_FFN_DIM, HIDDEN_DIM);
             dequant_matvec_q4_k(gf->expert_up_bufs[kk], norm_ptr, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
             silu_mul(gate_out, up_out, EXPERT_FFN_DIM);
-            memcpy(s_expert_inter[kk], gate_out, EXPERT_FFN_DIM * sizeof(float));
-        });
-    }
-    dispatch_group_wait(io_group, DISPATCH_TIME_FOREVER);
-
-    // Parallel pread down + compute
-    for (int k = 0; k < TOP_K_EXPERTS; k++) {
-        const int kk = k;
-        const uint32_t eid = top_idx[k];
-        dispatch_group_async(io_group, io_queue, ^{
+            // Read down from SSD + compute
             pread_expert(gf, down_exps, eid, gf->expert_down_bufs[kk]);
-            dequant_matvec_q5_k(gf->expert_down_bufs[kk], s_expert_inter[kk],
+            dequant_matvec_q5_k(gf->expert_down_bufs[kk], gate_out,
                                s_expert_downs[kk], HIDDEN_DIM, EXPERT_FFN_DIM);
         });
     }
     dispatch_group_wait(io_group, DISPATCH_TIME_FOREVER);
 
-    // Serial accumulate
-    for (int k = 0; k < TOP_K_EXPERTS; k++) {
+    for (int k = 0; k < TOP_K_EXPERTS; k++)
         vec_scaled_add(s->moe_out, s_expert_downs[k], top_w[k], HIDDEN_DIM);
-    }
 
     // 5. Shared expert
     tensor_matvec(gf, sh_gate_w, s->norm_out, s->expert_gate, SHARED_FFN_DIM, HIDDEN_DIM);
