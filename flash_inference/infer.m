@@ -989,7 +989,10 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
             const int vs = vh_start;
             dispatch_group_async(dg, dq, ^{
                 for (int vh = vs; vh < vs + 4 && vh < DN_NUM_V_HEADS; vh++) {
-                    int kh_idx = vh / (DN_NUM_V_HEADS / DN_NUM_K_HEADS);
+                    // GGUF stores V-heads in TILED order (not grouped)
+                    // Tiled: [v_per_k_0 of all k-heads, v_per_k_1 of all k-heads]
+                    // So k-head = vh % num_k_heads (NOT vh / num_v_per_k)
+                    int kh_idx = vh % DN_NUM_K_HEADS;
                     float decay = expf(dn_decay[vh]);
                     float beta_val = dn_beta[vh];
                     float *Sh = S + vh * DN_K_DIM * DN_V_DIM;
@@ -1472,7 +1475,8 @@ int main(int argc, const char *argv[]) {
             tokens[n_tok++] = 248045; // <|im_start|>
             tokens[n_tok++] = 74455; // assistant
             tokens[n_tok++] = 198;   // \n
-            // NOTE: No <think> token — Q4_K_M quantization breaks with thinking mode
+            tokens[n_tok++] = 248068; // <think>
+            tokens[n_tok++] = 198;   // \n
             printf("Prompt: \"%s\" (%u tokens with chat template)\n\n", prompt, n_tok);
         }
 
