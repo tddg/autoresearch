@@ -365,22 +365,25 @@ static void pread_expert(const GGUFFile *gf, const TensorInfo *t, uint32_t exper
 // ============================================================================
 
 // Pre-quantize float32 input vector to int8 blocks (for SDOT acceleration)
-// Each block of 32 floats → 32 int8 values + 1 float scale
-typedef struct { int8_t qs[32]; float d; } QuantizedBlock;
+// Each block of 32 floats → 32 int8 values + 1 float scale + float sum
+typedef struct { int8_t qs[32]; float d; float sum; } QuantizedBlock;
 
 static void quantize_input_q8(const float *x, QuantizedBlock *qx, uint32_t n) {
     for (uint32_t b = 0; b < n / 32; b++) {
         const float *xp = x + b * 32;
-        // Find max absolute value
+        // Find max absolute value and sum
         float32x4_t vmax = vdupq_n_f32(0);
+        float32x4_t vsum = vdupq_n_f32(0);
         for (int g = 0; g < 8; g++) {
-            float32x4_t v = vabsq_f32(vld1q_f32(xp + g * 4));
-            vmax = vmaxq_f32(vmax, v);
+            float32x4_t v = vld1q_f32(xp + g * 4);
+            vmax = vmaxq_f32(vmax, vabsq_f32(v));
+            vsum = vaddq_f32(vsum, v);
         }
         float amax = vmaxvq_f32(vmax);
         float d = amax / 127.0f;
         float id = (d != 0) ? 127.0f / amax : 0;
         qx[b].d = d;
+        qx[b].sum = vaddvq_f32(vsum);
         for (int j = 0; j < 32; j++) {
             int v = (int)roundf(xp[j] * id);
             qx[b].qs[j] = (int8_t)(v < -128 ? -128 : v > 127 ? 127 : v);
@@ -735,6 +738,151 @@ static void fused_gate_up_q4k(const void *gate_w, const void *up_w, const float 
         }
         gate_out[r] = vaddvq_f32(g_acc);
         up_out[r] = vaddvq_f32(u_acc);
+    }
+}
+
+// SDOT-accelerated Q4_K fused gate+up matvec
+// Math: result = d * sc * dot(q_nibble, x) - dmin * m * sum(x)
+// Uses vdotq_s32 for int8×int8 dot product, pre-quantized input
+static void fused_gate_up_q4k_sdot(const void *gate_w, const void *up_w,
+                                     const QuantizedBlock *qx, uint32_t n_qx_blocks,
+                                     float *gate_out, float *up_out,
+                                     uint32_t rows, uint32_t cols) {
+    uint32_t bpr = cols / 256;  // Q4K blocks per row
+    // Each Q4K block = 256 elements = 8 quantized blocks of 32
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint8_t *g_row = (const uint8_t *)gate_w + (uint64_t)r * bpr * 144;
+        const uint8_t *u_row = (const uint8_t *)up_w + (uint64_t)r * bpr * 144;
+        float g_sum = 0, u_sum = 0;
+        for (uint32_t b = 0; b < bpr; b++) {
+            const uint8_t *g_blk = g_row + b * 144, *u_blk = u_row + b * 144;
+            float g_d = *(const __fp16*)g_blk, g_dmin = *(const __fp16*)(g_blk+2);
+            float u_d = *(const __fp16*)u_blk, u_dmin = *(const __fp16*)(u_blk+2);
+            const uint8_t *g_sc = g_blk+4, *u_sc = u_blk+4;
+            const uint8_t *g_qs = g_blk+16, *u_qs = u_blk+16;
+            // qx block index: each Q4K block spans 256 elements = 8 qx blocks of 32
+            uint32_t qx_base = b * 8;
+            int is = 0;
+            for (int group = 0; group < 4; group++) {
+                uint8_t gsc1,gm1,gsc2,gm2, usc1,um1,usc2,um2;
+                get_scale_min_k4(is, g_sc, &gsc1, &gm1);
+                get_scale_min_k4(is+1, g_sc, &gsc2, &gm2);
+                get_scale_min_k4(is, u_sc, &usc1, &um1);
+                get_scale_min_k4(is+1, u_sc, &usc2, &um2);
+
+                const uint8_t *gq = g_qs + group * 32;
+                const uint8_t *uq = u_qs + group * 32;
+                // Low nibble block (32 elements) = 1 qx block
+                uint32_t qx_lo = qx_base + group * 2;
+                // High nibble block (32 elements) = next qx block
+                uint32_t qx_hi = qx_lo + 1;
+
+                // Extract low and high nibbles into int8 arrays for SDOT
+                // Low nibble: q & 0xF (0-15), high nibble: q >> 4 (0-15)
+                int8_t g_lo[32], g_hi[32], u_lo[32], u_hi[32];
+                for (int l = 0; l < 32; l++) {
+                    g_lo[l] = gq[l] & 0xF;
+                    g_hi[l] = gq[l] >> 4;
+                    u_lo[l] = uq[l] & 0xF;
+                    u_hi[l] = uq[l] >> 4;
+                }
+
+                // SDOT: dot(q_nibble, x_int8) for each sub-block
+                const int8_t *x_lo = qx[qx_lo].qs;
+                const int8_t *x_hi = qx[qx_hi].qs;
+                float x_d_lo = qx[qx_lo].d, x_d_hi = qx[qx_hi].d;
+                float x_sum_lo = qx[qx_lo].sum, x_sum_hi = qx[qx_hi].sum;
+
+                // Gate low nibble: SDOT
+                int32x4_t gd_lo = vdupq_n_s32(0);
+                gd_lo = vdotq_s32(gd_lo, vld1q_s8(g_lo), vld1q_s8(x_lo));
+                gd_lo = vdotq_s32(gd_lo, vld1q_s8(g_lo+16), vld1q_s8(x_lo+16));
+                g_sum += g_d * gsc1 * x_d_lo * (float)vaddvq_s32(gd_lo) - g_dmin * gm1 * x_sum_lo;
+
+                // Gate high nibble: SDOT
+                int32x4_t gd_hi = vdupq_n_s32(0);
+                gd_hi = vdotq_s32(gd_hi, vld1q_s8(g_hi), vld1q_s8(x_hi));
+                gd_hi = vdotq_s32(gd_hi, vld1q_s8(g_hi+16), vld1q_s8(x_hi+16));
+                g_sum += g_d * gsc2 * x_d_hi * (float)vaddvq_s32(gd_hi) - g_dmin * gm2 * x_sum_hi;
+
+                // Up low nibble: SDOT
+                int32x4_t ud_lo = vdupq_n_s32(0);
+                ud_lo = vdotq_s32(ud_lo, vld1q_s8(u_lo), vld1q_s8(x_lo));
+                ud_lo = vdotq_s32(ud_lo, vld1q_s8(u_lo+16), vld1q_s8(x_lo+16));
+                u_sum += u_d * usc1 * x_d_lo * (float)vaddvq_s32(ud_lo) - u_dmin * um1 * x_sum_lo;
+
+                // Up high nibble: SDOT
+                int32x4_t ud_hi = vdupq_n_s32(0);
+                ud_hi = vdotq_s32(ud_hi, vld1q_s8(u_hi), vld1q_s8(x_hi));
+                ud_hi = vdotq_s32(ud_hi, vld1q_s8(u_hi+16), vld1q_s8(x_hi+16));
+                u_sum += u_d * usc2 * x_d_hi * (float)vaddvq_s32(ud_hi) - u_dmin * um2 * x_sum_hi;
+
+                is += 2;
+            }
+        }
+        gate_out[r] = g_sum;
+        up_out[r] = u_sum;
+    }
+}
+
+// SDOT-accelerated Q5_K matvec
+// Q5_K: 5-bit values = low nibble (4-bit) | high bit from qh array
+// Math: result = d * sc * dot(q5, x) - dmin * m * sum(x)
+static void dequant_matvec_q5k_sdot(const void *A, const QuantizedBlock *qx,
+                                      float *y, uint32_t rows, uint32_t cols) {
+    uint32_t bpr = cols / 256;
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint8_t *row = (const uint8_t *)A + (uint64_t)r * bpr * 176;
+        float sum = 0;
+        for (uint32_t b = 0; b < bpr; b++) {
+            const uint8_t *blk = row + b * 176;
+            float d = *(const __fp16 *)blk;
+            float dmin = *(const __fp16 *)(blk + 2);
+            const uint8_t *scales = blk + 4;
+            const uint8_t *qh = blk + 16;
+            const uint8_t *qs = blk + 48;
+            uint32_t qx_base = b * 8;
+
+            int is = 0;
+            for (int group = 0; group < 4; group++) {
+                uint8_t sc1_raw, m1_raw, sc2_raw, m2_raw;
+                get_scale_min_k4(is, scales, &sc1_raw, &m1_raw);
+                get_scale_min_k4(is + 1, scales, &sc2_raw, &m2_raw);
+
+                const uint8_t *q = qs + group * 32;
+                uint32_t qx_lo = qx_base + group * 2;
+                uint32_t qx_hi = qx_lo + 1;
+
+                // Extract 5-bit values: low = (q & 0xF) | (qh_bit << 4), high = (q >> 4) | (qh_bit << 4)
+                int8_t lo_vals[32], hi_vals[32];
+                for (int l = 0; l < 32; l++) {
+                    uint8_t h0 = (qh[l] >> is) & 1;
+                    uint8_t h1 = (qh[l] >> (is+1)) & 1;
+                    lo_vals[l] = (int8_t)((q[l] & 0xF) | (h0 << 4));  // 0-31
+                    hi_vals[l] = (int8_t)((q[l] >> 4) | (h1 << 4));   // 0-31
+                }
+
+                const int8_t *x_lo = qx[qx_lo].qs;
+                const int8_t *x_hi = qx[qx_hi].qs;
+                float x_d_lo = qx[qx_lo].d, x_d_hi = qx[qx_hi].d;
+                float x_sum_lo = qx[qx_lo].sum, x_sum_hi = qx[qx_hi].sum;
+
+                // Low: SDOT
+                int32x4_t dot_lo = vdupq_n_s32(0);
+                dot_lo = vdotq_s32(dot_lo, vld1q_s8(lo_vals), vld1q_s8(x_lo));
+                dot_lo = vdotq_s32(dot_lo, vld1q_s8(lo_vals+16), vld1q_s8(x_lo+16));
+                sum += d * sc1_raw * x_d_lo * (float)vaddvq_s32(dot_lo) - dmin * m1_raw * x_sum_lo;
+
+                // High: SDOT
+                int32x4_t dot_hi = vdupq_n_s32(0);
+                dot_hi = vdotq_s32(dot_hi, vld1q_s8(hi_vals), vld1q_s8(x_hi));
+                dot_hi = vdotq_s32(dot_hi, vld1q_s8(hi_vals+16), vld1q_s8(x_hi+16));
+                sum += d * sc2_raw * x_d_hi * (float)vaddvq_s32(dot_hi) - dmin * m2_raw * x_sum_hi;
+
+                is += 2;
+            }
+        }
+        y[r] = sum;
     }
 }
 
@@ -2024,15 +2172,13 @@ typedef struct {
     uint32_t eid;
     int kk;
     const float *input;
+    const QuantizedBlock *qx_input;  // pre-quantized input for SDOT (HIDDEN_DIM/32 blocks)
     float *output; // [HIDDEN_DIM]
 } ExpertWorkItem;
 
 static void *expert_worker(void *arg) {
     ExpertWorkItem *w = (ExpertWorkItem *)arg;
-    // Use mmap pointer directly if available (avoids pread syscall for cached pages)
-    // Otherwise fall back to pread
     if (w->gf->expert_mmap) {
-        // Direct mmap access — OS handles paging from SSD transparently
         const void *gate_data = w->gf->expert_mmap + w->gf->tensor_data_offset +
             w->gate_t->offset + w->eid * type_size(w->gate_t->type, w->gate_t->dims[0] * w->gate_t->dims[1]);
         const void *up_data = w->gf->expert_mmap + w->gf->tensor_data_offset +
@@ -2040,19 +2186,28 @@ static void *expert_worker(void *arg) {
         const void *down_data = w->gf->expert_mmap + w->gf->tensor_data_offset +
             w->down_t->offset + w->eid * type_size(w->down_t->type, w->down_t->dims[0] * w->down_t->dims[1]);
         float gate_out[EXPERT_FFN_DIM], up_out[EXPERT_FFN_DIM];
-        fused_gate_up_q4k(gate_data, up_data, w->input, gate_out, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
+        // SDOT path for gate+up (Q4K × input)
+        fused_gate_up_q4k_sdot(gate_data, up_data, w->qx_input, HIDDEN_DIM/32,
+                                gate_out, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
         silu_mul(gate_out, up_out, EXPERT_FFN_DIM);
-        dequant_matvec_q5_k(down_data, gate_out, w->output, HIDDEN_DIM, EXPERT_FFN_DIM);
+        // SDOT path for down (Q5K × activation)
+        // Need to re-quantize the activation (gate_out after SwiGLU) for SDOT
+        QuantizedBlock qx_act[EXPERT_FFN_DIM / 32];
+        quantize_input_q8(gate_out, qx_act, EXPERT_FFN_DIM);
+        dequant_matvec_q5k_sdot(down_data, qx_act, w->output, HIDDEN_DIM, EXPERT_FFN_DIM);
     } else {
         pread_expert(w->gf, w->gate_t, w->eid, w->gf->expert_gate_bufs[w->kk]);
         pread_expert(w->gf, w->up_t, w->eid, w->gf->expert_up_bufs[w->kk]);
         pread_expert(w->gf, w->down_t, w->eid, w->gf->expert_down_bufs[w->kk]);
         float gate_out[EXPERT_FFN_DIM], up_out[EXPERT_FFN_DIM];
-        fused_gate_up_q4k(w->gf->expert_gate_bufs[w->kk], w->gf->expert_up_bufs[w->kk],
-                         w->input, gate_out, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
+        fused_gate_up_q4k_sdot(w->gf->expert_gate_bufs[w->kk], w->gf->expert_up_bufs[w->kk],
+                                w->qx_input, HIDDEN_DIM/32,
+                                gate_out, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
         silu_mul(gate_out, up_out, EXPERT_FFN_DIM);
-        dequant_matvec_q5_k(w->gf->expert_down_bufs[w->kk], gate_out,
-                           w->output, HIDDEN_DIM, EXPERT_FFN_DIM);
+        QuantizedBlock qx_act[EXPERT_FFN_DIM / 32];
+        quantize_input_q8(gate_out, qx_act, EXPERT_FFN_DIM);
+        dequant_matvec_q5k_sdot(w->gf->expert_down_bufs[w->kk], qx_act,
+                                 w->output, HIDDEN_DIM, EXPERT_FFN_DIM);
     }
     return NULL;
 }
@@ -2121,9 +2276,13 @@ static void forward_moe(InferState *s, GGUFFile *gf, MetalLMHead *mtl, int L) {
     static ThreadBatch batches[MOE_THREADS];
     static pthread_t ethreads[MOE_THREADS];
 
+    // Pre-quantize input for SDOT (shared across all expert threads)
+    static QuantizedBlock moe_qx_input[HIDDEN_DIM / 32];
+    quantize_input_q8(s->norm_out, moe_qx_input, HIDDEN_DIM);
+
     for (int k = 0; k < TOP_K_EXPERTS; k++) {
         ework[k] = (ExpertWorkItem){gf, gate_exps, up_exps, down_exps,
-                                     top_idx[k], k, s->norm_out, s_expert_downs[k]};
+                                     top_idx[k], k, s->norm_out, moe_qx_input, s_expert_downs[k]};
     }
 
     // Use GCD with MOE_THREADS concurrent blocks
@@ -2227,11 +2386,14 @@ static void forward_moe_deferred(InferState *s, GGUFFile *gf, MetalLMHead *mtl, 
                                                   s->norm_out);
         *out_gpu_cmd = cmd;
     } else {
-        // CPU path: 8-thread GCD
+        // CPU path: 8-thread GCD with SDOT
+        static QuantizedBlock def_qx_input[HIDDEN_DIM / 32];
+        quantize_input_q8(s->norm_out, def_qx_input, HIDDEN_DIM);
+
         static ExpertWorkItem def_ework[TOP_K_EXPERTS];
         for (int k = 0; k < TOP_K_EXPERTS; k++) {
             def_ework[k] = (ExpertWorkItem){gf, gate_exps, up_exps, down_exps,
-                                             top_idx[k], k, s->norm_out, expert_downs[k]};
+                                             top_idx[k], k, s->norm_out, def_qx_input, expert_downs[k]};
         }
 
         dispatch_group_t eg = dispatch_group_create();
