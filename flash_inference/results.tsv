@@ -34,3 +34,4 @@ commit	tok_per_sec	memory_mb	status	description
 0000032	8.26	2850	keep	SDOT int8 Q8_0: DeltaNet 39->20ms, FullAttn 17->8ms (2x speedup!)
 0000033	8.46	2850	keep	Deferred MoE pipeline: overlap routing+pread launch with next DN. 8.46 tok/s
 0000034	9.94	21600	keep	mmap+mlock expert weights: 18.1GB pinned in RAM. MoE 78->49ms. 9.94 tok/s!
+0000035	9.62	21600	keep	Systematic benchmark: 12 tests, 2200 tokens, P50=10.18, avg=9.62 tok/s
