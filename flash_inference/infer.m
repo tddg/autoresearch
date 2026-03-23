@@ -747,12 +747,25 @@ typedef struct {
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> ps_q6k;
     id<MTLComputePipelineState> ps_q8_0;
+    id<MTLComputePipelineState> ps_q4k_expert;  // Q4_K expert gate/up matvec
+    id<MTLComputePipelineState> ps_q5k_expert;  // Q5_K expert down matvec
+    id<MTLComputePipelineState> ps_swiglu;       // fused SwiGLU activation
     id<MTLBuffer> buf_weight;    // LM head weight
     id<MTLBuffer> buf_input;     // [HIDDEN_DIM]
     id<MTLBuffer> buf_output;    // [VOCAB_SIZE]
-    // Q8_0 GPU matmul buffers (for DeltaNet projections)
-    id<MTLBuffer> buf_q8_input;  // [HIDDEN_DIM]
-    id<MTLBuffer> buf_q8_output; // [max_rows] - reusable
+    id<MTLBuffer> buf_q8_input;
+    id<MTLBuffer> buf_q8_output;
+    // Expert GPU buffers: pread into these (shared memory), GPU computes from them
+    id<MTLBuffer> buf_expert_weights[TOP_K_EXPERTS]; // gate+up+down per expert (pread target)
+    id<MTLBuffer> buf_expert_input;    // [HIDDEN_DIM] norm_out (shared across experts)
+    id<MTLBuffer> buf_expert_gate[TOP_K_EXPERTS];  // [EXPERT_FFN_DIM] gate output
+    id<MTLBuffer> buf_expert_up[TOP_K_EXPERTS];    // [EXPERT_FFN_DIM] up output
+    id<MTLBuffer> buf_expert_act[TOP_K_EXPERTS];   // [EXPERT_FFN_DIM] SwiGLU output
+    id<MTLBuffer> buf_expert_out[TOP_K_EXPERTS];   // [HIDDEN_DIM] down output
+    uint64_t expert_gate_offset;  // offset within weight buffer for gate vs up vs down
+    uint64_t expert_up_offset;
+    uint64_t expert_down_offset;
+    uint64_t expert_total_size;   // total bytes per expert (gate+up+down)
 } MetalLMHead;
 
 static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size) {
@@ -829,22 +842,143 @@ static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size)
     "    y[tid] = sum;\n"
     "}\n";
 
+    // Q4_K expert matvec shader (for gate/up projections)
+    NSString *q4k_src = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "// Q4_K dequant matvec: y[row] = sum(dequant(A[row]) * x)\n"
+    "kernel void q4k_expert_matvec(\n"
+    "    device const uchar* A [[buffer(0)]],\n"
+    "    device const float* x [[buffer(1)]],\n"
+    "    device float* y [[buffer(2)]],\n"
+    "    constant uint& rows [[buffer(3)]],\n"
+    "    constant uint& cols [[buffer(4)]],\n"
+    "    uint tid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (tid >= rows) return;\n"
+    "    uint bpr = cols / 256;\n"
+    "    device const uchar* row = A + uint64_t(tid) * bpr * 144;\n"
+    "    float sum = 0.0f;\n"
+    "    for (uint b = 0; b < bpr; b++) {\n"
+    "        device const uchar* blk = row + b * 144;\n"
+    "        float d = float(*(device const half*)blk);\n"
+    "        float dmin = float(*(device const half*)(blk + 2));\n"
+    "        device const uchar* scales = blk + 4;\n"
+    "        device const uchar* qs = blk + 16;\n"
+    "        uint base = b * 256;\n"
+    "        uint is = 0;\n"
+    "        for (uint group = 0; group < 4; group++) {\n"
+    "            float sc1, m1, sc2, m2;\n"
+    "            if (is < 4) { sc1=d*float(scales[is]&63); m1=dmin*float(scales[is+4]&63); }\n"
+    "            else { sc1=d*float((scales[is+4]&0xF)|((scales[is-4]>>6)<<4)); m1=dmin*float((scales[is+4]>>4)|((scales[is]>>6)<<4)); }\n"
+    "            uint is1=is+1;\n"
+    "            if (is1 < 4) { sc2=d*float(scales[is1]&63); m2=dmin*float(scales[is1+4]&63); }\n"
+    "            else { sc2=d*float((scales[is1+4]&0xF)|((scales[is1-4]>>6)<<4)); m2=dmin*float((scales[is1+4]>>4)|((scales[is1]>>6)<<4)); }\n"
+    "            device const uchar* q = qs + group * 32;\n"
+    "            for (uint l = 0; l < 32; l++) {\n"
+    "                sum += (sc1*float(q[l]&0xF)-m1)*x[base+group*64+l];\n"
+    "                sum += (sc2*float(q[l]>>4)-m2)*x[base+group*64+32+l];\n"
+    "            }\n"
+    "            is += 2;\n"
+    "        }\n"
+    "    }\n"
+    "    y[tid] = sum;\n"
+    "}\n"
+    "// SwiGLU: out[i] = silu(gate[i]) * up[i]\n"
+    "kernel void swiglu(\n"
+    "    device const float* gate [[buffer(0)]],\n"
+    "    device const float* up [[buffer(1)]],\n"
+    "    device float* out [[buffer(2)]],\n"
+    "    constant uint& n [[buffer(3)]],\n"
+    "    uint tid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (tid >= n) return;\n"
+    "    float g = gate[tid];\n"
+    "    out[tid] = (g / (1.0f + exp(-g))) * up[tid];\n"
+    "}\n"
+    "// Q5_K dequant matvec\n"
+    "kernel void q5k_expert_matvec(\n"
+    "    device const uchar* A [[buffer(0)]],\n"
+    "    device const float* x [[buffer(1)]],\n"
+    "    device float* y [[buffer(2)]],\n"
+    "    constant uint& rows [[buffer(3)]],\n"
+    "    constant uint& cols [[buffer(4)]],\n"
+    "    uint tid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (tid >= rows) return;\n"
+    "    uint bpr = cols / 256;\n"
+    "    device const uchar* row = A + uint64_t(tid) * bpr * 176;\n"
+    "    float sum = 0.0f;\n"
+    "    for (uint b = 0; b < bpr; b++) {\n"
+    "        device const uchar* blk = row + b * 176;\n"
+    "        float d = float(*(device const half*)blk);\n"
+    "        float dmin = float(*(device const half*)(blk + 2));\n"
+    "        device const uchar* scales = blk + 4;\n"
+    "        device const uchar* qh = blk + 16;\n"
+    "        device const uchar* qs = blk + 48;\n"
+    "        uint base = b * 256;\n"
+    "        uint is = 0;\n"
+    "        for (uint group = 0; group < 4; group++) {\n"
+    "            float sc1, m1, sc2, m2;\n"
+    "            if (is < 4) { sc1=d*float(scales[is]&63); m1=dmin*float(scales[is+4]&63); }\n"
+    "            else { sc1=d*float((scales[is+4]&0xF)|((scales[is-4]>>6)<<4)); m1=dmin*float((scales[is+4]>>4)|((scales[is]>>6)<<4)); }\n"
+    "            uint is1=is+1;\n"
+    "            if (is1 < 4) { sc2=d*float(scales[is1]&63); m2=dmin*float(scales[is1+4]&63); }\n"
+    "            else { sc2=d*float((scales[is1+4]&0xF)|((scales[is1-4]>>6)<<4)); m2=dmin*float((scales[is1+4]>>4)|((scales[is1]>>6)<<4)); }\n"
+    "            device const uchar* q = qs + group * 32;\n"
+    "            for (uint l = 0; l < 32; l++) {\n"
+    "                uchar h0 = (qh[l] >> is) & 1;\n"
+    "                uchar h1 = (qh[l] >> (is+1)) & 1;\n"
+    "                sum += (sc1*float((q[l]&0xF)|(h0<<4))-m1)*x[base+group*64+l];\n"
+    "                sum += (sc2*float((q[l]>>4)|(h1<<4))-m2)*x[base+group*64+32+l];\n"
+    "            }\n"
+    "            is += 2;\n"
+    "        }\n"
+    "    }\n"
+    "    y[tid] = sum;\n"
+    "}\n";
+
+    // Combine all shader sources
+    NSString *allSrc = [NSString stringWithFormat:@"%@%@", src, q4k_src];
     NSError *err = nil;
-    id<MTLLibrary> lib = [m->device newLibraryWithSource:src options:nil error:&err];
+    id<MTLLibrary> lib = [m->device newLibraryWithSource:allSrc options:nil error:&err];
     if (!lib) { fprintf(stderr, "Metal shader error: %s\n", err.localizedDescription.UTF8String); exit(1); }
     m->ps_q6k = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q6k_matvec"] error:&err];
     m->ps_q8_0 = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q8_0_matvec"] error:&err];
+    m->ps_q4k_expert = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q4k_expert_matvec"] error:&err];
+    m->ps_q5k_expert = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q5k_expert_matvec"] error:&err];
+    m->ps_swiglu = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"swiglu"] error:&err];
 
     // LM head
     m->buf_weight = [m->device newBufferWithBytes:weight_data length:weight_size options:MTLResourceStorageModeShared];
     m->buf_input = [m->device newBufferWithLength:HIDDEN_DIM * 4 options:MTLResourceStorageModeShared];
     m->buf_output = [m->device newBufferWithLength:VOCAB_SIZE * 4 options:MTLResourceStorageModeShared];
 
-    // Q8_0 GPU buffers for DeltaNet projections
+    // Q8_0 GPU buffers
     m->buf_q8_input = [m->device newBufferWithLength:HIDDEN_DIM * 4 options:MTLResourceStorageModeShared];
-    m->buf_q8_output = [m->device newBufferWithLength:DN_QKV_DIM * 4 options:MTLResourceStorageModeShared]; // max output = 8192
+    m->buf_q8_output = [m->device newBufferWithLength:DN_QKV_DIM * 4 options:MTLResourceStorageModeShared];
 
-    printf("Metal GPU: %s (LM head + Q8_0 projections)\n", m->device.name.UTF8String);
+    // Expert GPU buffers (shared memory - CPU preads into them, GPU computes from them)
+    uint64_t gate_sz = type_size(12, (uint64_t)HIDDEN_DIM * EXPERT_FFN_DIM);
+    uint64_t up_sz = gate_sz;
+    uint64_t down_sz = type_size(13, (uint64_t)EXPERT_FFN_DIM * HIDDEN_DIM);
+    m->expert_gate_offset = 0;
+    m->expert_up_offset = gate_sz;
+    m->expert_down_offset = gate_sz + up_sz;
+    m->expert_total_size = gate_sz + up_sz + down_sz;
+    for (int k = 0; k < TOP_K_EXPERTS; k++) {
+        m->buf_expert_weights[k] = [m->device newBufferWithLength:m->expert_total_size
+                                                          options:MTLResourceStorageModeShared];
+        m->buf_expert_gate[k] = [m->device newBufferWithLength:EXPERT_FFN_DIM * 4 options:MTLResourceStorageModeShared];
+        m->buf_expert_up[k] = [m->device newBufferWithLength:EXPERT_FFN_DIM * 4 options:MTLResourceStorageModeShared];
+        m->buf_expert_act[k] = [m->device newBufferWithLength:EXPERT_FFN_DIM * 4 options:MTLResourceStorageModeShared];
+        m->buf_expert_out[k] = [m->device newBufferWithLength:HIDDEN_DIM * 4 options:MTLResourceStorageModeShared];
+    }
+    m->buf_expert_input = [m->device newBufferWithLength:HIDDEN_DIM * 4 options:MTLResourceStorageModeShared];
+
+    printf("Metal GPU: %s (LM head + expert Q4K/Q5K compute)\n", m->device.name.UTF8String);
+    printf("  Expert buffers: %d x %.1f MB = %.1f MB GPU-shared\n",
+           TOP_K_EXPERTS, m->expert_total_size / (1024.0*1024), TOP_K_EXPERTS * m->expert_total_size / (1024.0*1024));
     return m;
 }
 
@@ -865,6 +999,60 @@ static void metal_lm_head_compute(MetalLMHead *m, const float *input, float *out
     [cmd commit];
     [cmd waitUntilCompleted];
     memcpy(output, m->buf_output.contents, VOCAB_SIZE * sizeof(float));
+}
+
+// GPU expert compute: dispatches gate+up+SwiGLU+down for all K experts in ONE command buffer
+static void metal_expert_compute(MetalLMHead *m, int K) {
+    uint32_t gate_rows = EXPERT_FFN_DIM, gate_cols = HIDDEN_DIM;
+    uint32_t down_rows = HIDDEN_DIM, down_cols = EXPERT_FFN_DIM;
+    uint32_t act_n = EXPERT_FFN_DIM;
+    NSUInteger tpg4k = MIN((NSUInteger)gate_rows, m->ps_q4k_expert.maxTotalThreadsPerThreadgroup);
+    NSUInteger tpg5k = MIN((NSUInteger)down_rows, m->ps_q5k_expert.maxTotalThreadsPerThreadgroup);
+    NSUInteger tpg_swi = MIN((NSUInteger)act_n, m->ps_swiglu.maxTotalThreadsPerThreadgroup);
+
+    id<MTLCommandBuffer> cmd = [m->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+
+    for (int k = 0; k < K; k++) {
+        // Gate matvec: expert_weights[gate_offset:] × input → gate[k]
+        [enc setComputePipelineState:m->ps_q4k_expert];
+        [enc setBuffer:m->buf_expert_weights[k] offset:m->expert_gate_offset atIndex:0];
+        [enc setBuffer:m->buf_expert_input offset:0 atIndex:1];
+        [enc setBuffer:m->buf_expert_gate[k] offset:0 atIndex:2];
+        [enc setBytes:&gate_rows length:4 atIndex:3];
+        [enc setBytes:&gate_cols length:4 atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(gate_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg4k, 1, 1)];
+
+        // Up matvec: expert_weights[up_offset:] × input → up[k]
+        [enc setComputePipelineState:m->ps_q4k_expert];
+        [enc setBuffer:m->buf_expert_weights[k] offset:m->expert_up_offset atIndex:0];
+        [enc setBuffer:m->buf_expert_input offset:0 atIndex:1];
+        [enc setBuffer:m->buf_expert_up[k] offset:0 atIndex:2];
+        [enc setBytes:&gate_rows length:4 atIndex:3];
+        [enc setBytes:&gate_cols length:4 atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(gate_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg4k, 1, 1)];
+
+        // SwiGLU: silu(gate) * up → act[k]
+        [enc setComputePipelineState:m->ps_swiglu];
+        [enc setBuffer:m->buf_expert_gate[k] offset:0 atIndex:0];
+        [enc setBuffer:m->buf_expert_up[k] offset:0 atIndex:1];
+        [enc setBuffer:m->buf_expert_act[k] offset:0 atIndex:2];
+        [enc setBytes:&act_n length:4 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(act_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg_swi, 1, 1)];
+
+        // Down matvec: expert_weights[down_offset:] × act → out[k]
+        [enc setComputePipelineState:m->ps_q5k_expert];
+        [enc setBuffer:m->buf_expert_weights[k] offset:m->expert_down_offset atIndex:0];
+        [enc setBuffer:m->buf_expert_act[k] offset:0 atIndex:1];
+        [enc setBuffer:m->buf_expert_out[k] offset:0 atIndex:2];
+        [enc setBytes:&down_rows length:4 atIndex:3];
+        [enc setBytes:&down_cols length:4 atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(down_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg5k, 1, 1)];
+    }
+
+    [enc endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
 }
 
 // ============================================================================
@@ -1198,7 +1386,7 @@ static void *expert_worker(void *arg) {
 // MoE Forward
 // ============================================================================
 
-static void forward_moe(InferState *s, GGUFFile *gf, int L) {
+static void forward_moe(InferState *s, GGUFFile *gf, MetalLMHead *mtl, int L) {
     char nm[128];
     #define T(suffix) (snprintf(nm,sizeof(nm),"blk.%d." suffix,L), tfind(gf,nm))
 
@@ -1247,12 +1435,12 @@ static void forward_moe(InferState *s, GGUFFile *gf, int L) {
         fprintf(stderr, "]\n");
     }
 
-    // 4. Start pread for ALL experts immediately (OS page cache serves hot experts from RAM)
-    // Then compute shared expert on CPU while preads complete in background
+    // 4. CPU expert compute with overlapped shared expert
+    // (GPU dispatch overhead too high for small expert matmuls)
     memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
     static float s_expert_downs[TOP_K_EXPERTS][HIDDEN_DIM];
 
-    // Phase A: Launch all expert I/O + compute in background threads
+    // Phase A: Launch I/O + compute threads
     static ExpertWorkItem ework[TOP_K_EXPERTS];
     static pthread_t ethreads[TOP_K_EXPERTS];
     for (int k = 0; k < TOP_K_EXPERTS; k++) {
@@ -1261,18 +1449,16 @@ static void forward_moe(InferState *s, GGUFFile *gf, int L) {
         pthread_create(&ethreads[k], NULL, expert_worker, &ework[k]);
     }
 
-    // Phase B: Compute shared expert ON THIS THREAD while expert I/O runs in background
-    // This overlaps shared expert compute (~1ms) with expert pread I/O (~1.3ms per expert)
+    // Phase B: Shared expert on main thread (overlaps with expert I/O)
     tensor_matvec(gf, sh_gate_w, s->norm_out, s->expert_gate, SHARED_FFN_DIM, HIDDEN_DIM);
     tensor_matvec(gf, sh_up_w, s->norm_out, s->expert_up, SHARED_FFN_DIM, HIDDEN_DIM);
     silu_mul(s->expert_gate, s->expert_up, SHARED_FFN_DIM);
     tensor_matvec(gf, sh_down_w, s->expert_gate, s->expert_down, HIDDEN_DIM, SHARED_FFN_DIM);
     float sig = sigmoid_scalar(vec_dot((const float*)tdata(gf, sh_gate_inp), s->norm_out, HIDDEN_DIM));
 
-    // Phase C: Wait for expert threads, then accumulate
+    // Phase C: Wait + accumulate
     for (int k = 0; k < TOP_K_EXPERTS; k++)
         pthread_join(ethreads[k], NULL);
-
     for (int k = 0; k < TOP_K_EXPERTS; k++)
         vec_scaled_add(s->moe_out, s_expert_downs[k], top_w[k], HIDDEN_DIM);
     vec_scaled_add(s->moe_out, s->expert_down, sig, HIDDEN_DIM);
@@ -1334,7 +1520,7 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
         }
 
         clock_gettime(CLOCK_MONOTONIC, &ta0);
-        forward_moe(s, gf, L);
+        forward_moe(s, gf, mtl, L);
         clock_gettime(CLOCK_MONOTONIC, &ta1);
         t_moe += (ta1.tv_sec-ta0.tv_sec) + (ta1.tv_nsec-ta0.tv_nsec)/1e9;
 
