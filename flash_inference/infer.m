@@ -651,14 +651,31 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
 
     // 1. Norm
     rms_norm(s->hidden, (const float*)tdata(gf, norm_w), s->norm_out, HIDDEN_DIM);
-    if (debug_token && L == 0) debug_vec("dn_L0_norm", s->norm_out, HIDDEN_DIM);
 
-    // 2. Projections
-    tensor_matvec(gf, qkv_w, s->norm_out, s->dn_qkv, DN_QKV_DIM, HIDDEN_DIM);
-    if (debug_token && L == 0) debug_vec("dn_L0_qkv", s->dn_qkv, DN_QKV_DIM);
-    tensor_matvec(gf, gate_w, s->norm_out, s->dn_gate, DN_GATE_DIM, HIDDEN_DIM);
-    tensor_matvec(gf, alpha_w, s->norm_out, s->dn_alpha_proj, DN_NUM_V_HEADS, HIDDEN_DIM);
-    tensor_matvec(gf, beta_w, s->norm_out, s->dn_beta, DN_NUM_V_HEADS, HIDDEN_DIM);
+    // 2. Projections (parallel: QKV and gate can run concurrently)
+    {
+        dispatch_group_t pg = dispatch_group_create();
+        dispatch_queue_t pq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        const float *norm = s->norm_out;
+        float *qkv_out = s->dn_qkv, *gate_out = s->dn_gate;
+        float *alpha_out = s->dn_alpha_proj, *beta_out = s->dn_beta;
+        const void *qkv_d = tdata(gf, qkv_w);
+        const void *gate_d = tdata(gf, gate_w);
+        const void *alpha_d = tdata(gf, alpha_w);
+        const void *beta_d = tdata(gf, beta_w);
+
+        dispatch_group_async(pg, pq, ^{
+            dequant_matvec_q8_0(qkv_d, norm, qkv_out, DN_QKV_DIM, HIDDEN_DIM);
+        });
+        dispatch_group_async(pg, pq, ^{
+            dequant_matvec_q8_0(gate_d, norm, gate_out, DN_GATE_DIM, HIDDEN_DIM);
+        });
+        dispatch_group_async(pg, pq, ^{
+            dequant_matvec_q8_0(alpha_d, norm, alpha_out, DN_NUM_V_HEADS, HIDDEN_DIM);
+            dequant_matvec_q8_0(beta_d, norm, beta_out, DN_NUM_V_HEADS, HIDDEN_DIM);
+        });
+        dispatch_group_wait(pg, DISPATCH_TIME_FOREVER);
+    }
 
     // 3. Conv1d step
     // conv_w GGUF dims=[4, 8192]: innermost=4 (kernel), outermost=8192 (channels)
@@ -707,43 +724,40 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
         s->dn_beta[h] = sigmoid_scalar(s->dn_beta[h]);
     }
 
-    // 7. Delta rule state update + output
+    // 7. Delta rule state update + output (BLAS-accelerated)
+    // S is [DN_K_DIM, DN_V_DIM] row-major = column-major [DN_V_DIM, DN_K_DIM] for BLAS
     float *S = s->dn_state[L];
     for (int vh = 0; vh < DN_NUM_V_HEADS; vh++) {
-        int kh = vh / (DN_NUM_V_HEADS / DN_NUM_K_HEADS); // 2 v-heads per k-head
+        int kh_idx = vh / (DN_NUM_V_HEADS / DN_NUM_K_HEADS);
         float decay = expf(s->dn_decay[vh]);
         float beta_val = s->dn_beta[vh];
         float *Sh = S + vh * DN_K_DIM * DN_V_DIM;
-        const float *qh = q + kh * DN_K_DIM;
-        const float *kh_p = k + kh * DN_K_DIM;
+        const float *qh = q + kh_idx * DN_K_DIM;
+        const float *kh_p = k + kh_idx * DN_K_DIM;
         const float *vh_p = v + vh * DN_V_DIM;
         float *oh = s->dn_output + vh * DN_V_DIM;
 
-        // Retrieve from UN-decayed state, then scale by decay
-        // (equivalent to: decay S first, then retrieve, but saves a pass over S)
+        // Retrieve: retrieved = S^T @ k (BLAS: y = A^T x where A is [Dk,Dv] row-major)
+        // In col-major: A is [Dv,Dk], so A^T x = sgemv NoTrans on col-major [Dk,Dv]
         float retrieved[DN_V_DIM];
-        for (int j = 0; j < DN_V_DIM; j++) {
-            float sum = 0;
-            for (int i = 0; i < DN_K_DIM; i++)
-                sum += Sh[i * DN_V_DIM + j] * kh_p[i];
-            retrieved[j] = sum * decay; // scale by decay: retrieve from decayed state
-        }
+        cblas_sgemv(CblasRowMajor, CblasTrans, DN_K_DIM, DN_V_DIM,
+                    decay, Sh, DN_V_DIM, kh_p, 1, 0.0f, retrieved, 1);
 
-        // Update: S = decay*S + k ⊗ (v - retrieved_decayed) * beta
-        for (int i = 0; i < DN_K_DIM; i++) {
-            for (int j = 0; j < DN_V_DIM; j++) {
-                float delta = (vh_p[j] - retrieved[j]) * beta_val;
-                Sh[i * DN_V_DIM + j] = decay * Sh[i * DN_V_DIM + j] + kh_p[i] * delta;
-            }
-        }
+        // Decay S: S *= decay (in-place scale)
+        cblas_sscal(DN_K_DIM * DN_V_DIM, decay, Sh, 1);
 
-        // Read: output = S^T q
-        for (int j = 0; j < DN_V_DIM; j++) {
-            float sum = 0;
-            for (int i = 0; i < DN_K_DIM; i++)
-                sum += Sh[i * DN_V_DIM + j] * qh[i];
-            oh[j] = sum;
-        }
+        // Compute delta = (v - retrieved) * beta
+        float delta[DN_V_DIM];
+        for (int j = 0; j < DN_V_DIM; j++)
+            delta[j] = (vh_p[j] - retrieved[j]) * beta_val;
+
+        // Write: S += k ⊗ delta (rank-1 update)
+        cblas_sger(CblasRowMajor, DN_K_DIM, DN_V_DIM, 1.0f,
+                   kh_p, 1, delta, 1, Sh, DN_V_DIM);
+
+        // Read: output = S^T @ q
+        cblas_sgemv(CblasRowMajor, CblasTrans, DN_K_DIM, DN_V_DIM,
+                    1.0f, Sh, DN_V_DIM, qh, 1, 0.0f, oh, 1);
     }
 
     // 8. Gated output: rms_norm(output) * silu(gate)
