@@ -1,10 +1,16 @@
 # Flash Inference: Qwen3.5-35B-A3B on Apple Silicon
 
 ## Current Status
-- **9.62 tok/s** average (P50=10.18) across 12 diverse benchmarks, 2200 tokens
-- **Correctness verified**: "Paris", "51", "Bonjour" — model produces correct answers
-- **36 experiments** completed (30 kept, 6 discarded)
+- **15.4 tok/s** steady-state (MoE=21ms, DN=22ms, FA=9ms, LM=13ms = 65ms/token)
+- **Correctness verified**: "Paris" — model produces correct answers with SDOT
+- **38 experiments** completed (31 kept, 7 discarded)
 - See `PROGRESS.md` for complete history, `benchmark_results.md` for full results
+
+## Workflow: After Each Experiment
+**Always** record results after every optimization experiment:
+1. Add a row to `results.tsv` (experiment number, tok/s, memory, keep/discard, description)
+2. Run `python3 plot_progress.py` to regenerate `progress.png`
+3. Update this file's "Current Status" section if a new best is achieved
 
 ## Model
 - Qwen3.5-35B-A3B Q4_K_M GGUF (22GB), hybrid DeltaNet + MoE

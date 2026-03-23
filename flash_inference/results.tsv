@@ -35,3 +35,5 @@ commit	tok_per_sec	memory_mb	status	description
 0000033	8.46	2850	keep	Deferred MoE pipeline: overlap routing+pread launch with next DN. 8.46 tok/s
 0000034	9.94	21600	keep	mmap+mlock expert weights: 18.1GB pinned in RAM. MoE 78->49ms. 9.94 tok/s!
 0000035	9.62	21600	keep	Systematic benchmark: 12 tests, 2200 tokens, P50=10.18, avg=9.62 tok/s
+0000036	7.16	21600	discard	GPU batched MoE (per-tensor Metal buffers): 79ms vs CPU 50ms. Dispatch overhead dominates.
+0000037	15.40	21600	keep	SDOT Q4K/Q5K expert MoE: 50ms->21ms. Total 65ms = 15.4 tok/s. Target reached!
