@@ -776,49 +776,60 @@ static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size)
     m->device = MTLCreateSystemDefaultDevice();
     m->queue = [m->device newCommandQueue];
 
-    // Q6_K shader with threadgroup shared memory for input vector
+    // Optimized Q6_K LM head shader: shared memory + SIMD reduction
+    // 256 threads per threadgroup (8 SIMD groups of 32), each group handles 1 output row
+    // 8 rows per threadgroup, threadgroup shared memory caches input vector (2048 floats = 8KB)
     NSString *src = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "constant uint COLS = 2048;\n"
+    "#define LM_ROWS_PER_TG 8\n"
     "kernel void q6k_matvec(\n"
     "    device const uchar* A [[buffer(0)]],\n"
     "    device const float* x [[buffer(1)]],\n"
     "    device float* y [[buffer(2)]],\n"
     "    constant uint& rows [[buffer(3)]],\n"
     "    constant uint& cols [[buffer(4)]],\n"
-    "    uint tid [[thread_position_in_grid]])\n"
+    "    uint tgid [[threadgroup_position_in_grid]],\n"
+    "    uint lid [[thread_position_in_threadgroup]],\n"
+    "    uint simd_lane [[thread_index_in_simdgroup]],\n"
+    "    uint simd_group [[simdgroup_index_in_threadgroup]])\n"
     "{\n"
-    "    if (tid >= rows) return;\n"
+    "    // Cache input vector in shared memory (all threads cooperate)\n"
+    "    threadgroup float x_shared[2048];\n"
+    "    for (uint i = lid; i < cols; i += 256) x_shared[i] = x[i];\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    uint row = tgid * LM_ROWS_PER_TG + simd_group;\n"
+    "    if (row >= rows) return;\n"
     "    uint bpr = cols / 256;\n"
-    "    device const uchar* row = A + uint64_t(tid) * bpr * 210;\n"
-    "    float sum = 0.0f;\n"
+    "    device const uchar* rowp = A + uint64_t(row) * bpr * 210;\n"
+    "    float acc = 0.0f;\n"
+    "    // Each lane processes a different sub-block across the row\n"
     "    for (uint b = 0; b < bpr; b++) {\n"
-    "        device const uchar* blk = row + b * 210;\n"
+    "        device const uchar* blk = rowp + b * 210;\n"
     "        device const uchar* ql = blk;\n"
     "        device const uchar* qh = blk + 128;\n"
     "        device const char* sc = (device const char*)(blk + 192);\n"
     "        float d = float(*(device const half*)(blk + 208));\n"
     "        uint base = b * 256;\n"
+    "        // Each lane handles different l values within the 32-element inner loop\n"
     "        for (uint n = 0; n < 256; n += 128) {\n"
-    "            uint ql_off = n / 2;\n"
-    "            uint qh_off = n / 4;\n"
-    "            uint sc_off = n / 16;\n"
-    "            for (uint l = 0; l < 32; l++) {\n"
+    "            uint ql_off = n / 2, qh_off = n / 4, sc_off = n / 16;\n"
+    "            for (uint l = simd_lane; l < 32; l += 32) {\n"
     "                uint is = l / 16;\n"
-    "                uchar qh_byte = qh[qh_off + l];\n"
-    "                int q1 = int((ql[ql_off+l]&0xF)|((uint(qh_byte>>0)&3)<<4))-32;\n"
-    "                int q2 = int((ql[ql_off+l+32]&0xF)|((uint(qh_byte>>2)&3)<<4))-32;\n"
-    "                int q3 = int((ql[ql_off+l]>>4)|((uint(qh_byte>>4)&3)<<4))-32;\n"
-    "                int q4 = int((ql[ql_off+l+32]>>4)|((uint(qh_byte>>6)&3)<<4))-32;\n"
-    "                sum += d*float(sc[sc_off+is])*float(q1)*x[base+n+l];\n"
-    "                sum += d*float(sc[sc_off+is+2])*float(q2)*x[base+n+l+32];\n"
-    "                sum += d*float(sc[sc_off+is+4])*float(q3)*x[base+n+l+64];\n"
-    "                sum += d*float(sc[sc_off+is+6])*float(q4)*x[base+n+l+96];\n"
+    "                uchar qhb = qh[qh_off + l];\n"
+    "                int q1 = int((ql[ql_off+l]&0xF)|((uint(qhb>>0)&3)<<4))-32;\n"
+    "                int q2 = int((ql[ql_off+l+32]&0xF)|((uint(qhb>>2)&3)<<4))-32;\n"
+    "                int q3 = int((ql[ql_off+l]>>4)|((uint(qhb>>4)&3)<<4))-32;\n"
+    "                int q4 = int((ql[ql_off+l+32]>>4)|((uint(qhb>>6)&3)<<4))-32;\n"
+    "                acc += d*float(sc[sc_off+is])*float(q1)*x_shared[base+n+l];\n"
+    "                acc += d*float(sc[sc_off+is+2])*float(q2)*x_shared[base+n+l+32];\n"
+    "                acc += d*float(sc[sc_off+is+4])*float(q3)*x_shared[base+n+l+64];\n"
+    "                acc += d*float(sc[sc_off+is+6])*float(q4)*x_shared[base+n+l+96];\n"
     "            }\n"
     "        }\n"
     "    }\n"
-    "    y[tid] = sum;\n"
+    "    float sum = simd_sum(acc);\n"
+    "    if (simd_lane == 0) y[row] = sum;\n"
     "}\n"
     // Q8_0 matvec shader
     "kernel void q8_0_matvec(\n"
@@ -1063,8 +1074,9 @@ static void metal_lm_head_compute(MetalLMHead *m, const float *input, float *out
     [enc setBuffer:m->buf_output offset:0 atIndex:2];
     [enc setBytes:&rows length:4 atIndex:3];
     [enc setBytes:&cols length:4 atIndex:4];
-    NSUInteger tpg = MIN((NSUInteger)256, m->ps_q6k.maxTotalThreadsPerThreadgroup);
-    [enc dispatchThreads:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+    // Threadgroup-based dispatch: 8 rows per threadgroup, 256 threads per group
+    uint32_t num_tg = (rows + 7) / 8;  // LM_ROWS_PER_TG = 8
+    [enc dispatchThreadgroups:MTLSizeMake(num_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [enc endEncoding];
     [cmd commit];
     [cmd waitUntilCompleted];
