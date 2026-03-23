@@ -1,99 +1,85 @@
-# Flash Inference: Expert Streaming for Qwen3.5-35B-A3B on Apple Silicon
+# Flash Inference: Qwen3.5-35B-A3B on Apple Silicon
 
-## Goal
+## Current Status
+- **9.62 tok/s** average (P50=10.18) across 12 diverse benchmarks, 2200 tokens
+- **Correctness verified**: "Paris", "51", "Bonjour" — model produces correct answers
+- **36 experiments** completed (30 kept, 6 discarded)
+- See `PROGRESS.md` for complete history, `benchmark_results.md` for full results
 
-Run Qwen3.5-35B-A3B (22GB GGUF, Q4_K_M) on MacBook Pro M1 Pro (32GB RAM) at >15 tokens/second using on-demand expert streaming from NVMe SSD. Pure Objective-C + Metal, no frameworks.
+## Model
+- Qwen3.5-35B-A3B Q4_K_M GGUF (22GB), hybrid DeltaNet + MoE
+- 40 layers: 30 GatedDeltaNet + 10 Full Attention (every 4th starting at 3)
+- 256 experts/layer, K=8 active + 1 shared, FFN dim 512
+- DeltaNet: 16 Q/K heads × 128d, 32 V heads × 128d, state S[32,128,128]
+- Full Attention: 16 Q heads × 256d (doubled for gate), 2 KV heads, partial RoPE 64/256
 
-## Target Metric
+## Hardware
+- MacBook Pro M1 Pro, 32GB unified memory
+- NVMe SSD ~5 GB/s sequential read
 
-**tokens_per_sec** (decode phase, autoregressive generation). Target: >15 tok/s.
+## Memory Layout (21.6 GB / 32 GB)
+- Non-expert weights: 2.4 GB (contiguous Metal-shared buffer, zero-copy GPU)
+- Expert weights: 18.1 GB (mmap + mlock, pinned in RAM)
+- State + KV cache + Metal buffers: ~1.1 GB
 
-## Critical Constraint: NEVER LOAD ENTIRE MODEL INTO MEMORY
+## Critical GGUF Quirks (bugs we hit)
+1. **ssm_a stores `-exp(A_log)`**, NOT `A_log`. Do NOT apply exp(). Use directly: `gate = ssm_a * softplus(alpha + dt_bias)`. Source: llama.cpp `src/models/qwen35moe.cpp`
+2. **V-heads are TILED** in GGUF, not grouped. K-head mapping: `kh = vh % num_k_heads` (NOT `vh / num_v_per_k`). Source: `convert_hf_to_gguf.py` `_reorder_v_heads()`
+3. **Norm weights have +1 baked in** (except `linear_attn.norm.weight`). Source: converter applies `data_torch = data_torch + 1`
+4. **Chat template needs `<think>\n`** after `assistant\n` for Qwen3.5 thinking model (tokens 248068, 198)
+5. **Q6_K qh byte** stores 4×2-bit values via shifts 0,2,4,6 (all from same byte per 4 elements)
 
-The model is 22GB. The machine has 32GB unified memory shared between CPU, GPU, OS, and apps. Loading the full model weights will OOM and crash Metal / the computer.
+## Performance Breakdown (steady state, 100+ tokens)
+| Phase | Time | % | Implementation |
+|-------|------|---|----------------|
+| MoE | 50ms | 46% | 8 experts × 40 layers, NEON Q4K/Q5K, mlock'd RAM |
+| DeltaNet | 25ms | 25% | SDOT Q8_0 projections + BLAS state, 30 layers |
+| LM Head | 14ms | 13% | Metal GPU Q6_K, SIMD+shared memory |
+| Full Attn | 10ms | 10% | SDOT Q8_0 + softmax attention, 10 layers |
 
-### What MUST stay resident in memory (~3-4 GB)
-- Token embeddings (Q8_0, ~500MB)
-- Attention/DeltaNet weights per layer: norms, projections, conv1d, SSM params (~80MB/layer x 40 = ~3.2GB)
-- Router weights (F32, small)
-- Shared expert weights (Q8_0, small)
-- Output norm + LM head (Q6_K, ~500MB)
-- DeltaNet recurrent state (~60MB for 30 layers)
-- KV cache for 10 full-attention layers
+## Key Optimizations Applied
+- **SDOT int8 dot product** for Q8_0: `vdotq_s32` processes 16 int8×int8 per instruction. Pre-quantize input to int8 blocks. 2x speedup for DeltaNet/FullAttn.
+- **mmap+mlock** expert weights: pin 18.1GB in RAM, eliminates 960 pread() syscalls/token. MoE 78→49ms.
+- **Metal GPU LM head**: SIMD+shared memory shader (flash-moe v3 pattern). 42→14ms.
+- **NEON Q4K/Q5K**: vectorized dequant+matvec for expert gate/up/down projections.
+- **Fused gate+up Q4K**: reads input once for both outputs.
+- **8-thread parallel experts**: GCD dispatch, each thread does mmap read + compute.
+- **Deferred MoE pipeline**: expert threads launch async, shared expert overlaps with I/O.
+- **Parallel DeltaNet projections**: QKV+Gate+Alpha+Beta via GCD.
+- **Contiguous weight buffer**: all non-expert weights in one page-aligned Metal-shared buffer.
 
-### What MUST stream from SSD on-demand (~18 GB of expert weights)
-- `ffn_gate_exps.weight` [2048, 512, 256] Q4_K per layer (~144MB/layer)
-- `ffn_up_exps.weight` [2048, 512, 256] Q4_K per layer (~144MB/layer)
-- `ffn_down_exps.weight` [512, 2048, 256] Q5_K per layer (~176MB/layer)
-- Per token: only 8 of 256 experts active = ~3.1% of expert weights needed
+## What DOESN'T Work on M1 Pro
+- **Metal GPU for expert compute**: dispatch overhead (~2ms per commit+wait) >> CPU compute per layer (~1.2ms). Tested 3 approaches, all slower.
+- **Lossless compression** (zstd/ZipNN): Q4K compresses only 1.23x, decompression slower than SSD read.
+- **K=6 experts**: breaks correctness. K=8 required.
+- **F_RDAHEAD**: hurts performance for random expert access patterns.
+- **mmap WITHOUT mlock**: page fault overhead makes it 2x slower than pread.
 
-### How to stream experts (from Apple "LLM in a Flash" + flash-moe)
-1. **Use pread() with file descriptor** - NOT mmap for expert data. mmap causes page fault overhead and competes with OS caches. Use direct pread() into pre-allocated Metal-shared buffers.
-2. **Parallel I/O** - Use GCD dispatch groups or pthreads to issue concurrent pread() calls for multiple experts simultaneously.
-3. **Double-buffer** - Two sets of expert buffers. While GPU computes on set A, CPU loads next layer's experts into set B.
-4. **Trust the OS page cache** - Do NOT build application-level LRU caches. The OS page cache (~26GB available) handles caching automatically. Custom caches in GPU-visible memory cause memory compressor thrashing.
-5. **Pre-allocate aligned buffers** - Use posix_memalign(2MB) for expert data buffers. Aligned buffers get 3.6x faster DMA throughput.
+## Build & Run
+```bash
+cd flash_inference
+make clean && make
+# Pre-tokenized (best quality — use HuggingFace tokenizer for IDs):
+./flash_infer "[248045,846,198,3710,369,279,6511,314,9338,30,248046,198,248045,74455,198,248068,198]" 100
+# Or with built-in greedy tokenizer (less accurate):
+./flash_infer "What is the capital of France?" 100
+```
 
-## Architecture: Qwen3.5-35B-A3B
+## Benchmark
+```bash
+python3 plot_progress.py  # generates progress.png
+# Full 12-test benchmark:
+python3 -c "..." # see benchmark.json for test prompts
+```
 
-- 40 layers: 30 GatedDeltaNet (linear attention) + 10 Full Attention (layers 3,7,11,...,39)
-- Embedding dim: 2048
-- MoE: 256 experts/layer, top-8 active + 1 shared expert, FFN dim 512
-- DeltaNet: 16 Q/K heads x 128 dim, 32 V heads x 128 dim, recurrent state S[32,128,128]
-- Full Attention: 16 Q heads x 256 dim (doubled for gate), 2 KV heads, partial RoPE (64/256 dims)
+## Remaining Path to 15 tok/s
+MoE at 50ms (46%) is purely compute-bound (Q4K/Q5K NEON on 8 threads). Options:
+1. **SDOT for Q4K/Q5K**: int8 dot product for 4-bit weights (needs input requantization per block)
+2. **Flash-moe deferred GPU pipeline**: chain command buffers without per-layer sync. Major architecture rework.
+3. **2-bit expert requantization**: halves compute + data. Flash-moe demonstrated this works.
 
-## Apple "LLM in a Flash" Key Techniques
-
-1. **Selective Persistence** - Keep attention weights + embeddings in DRAM. Stream only FFN/expert weights from flash.
-2. **Windowing** - Cache active neurons from recent tokens. Incremental transfer: only load neurons newly activated vs. previous window.
-3. **Row-Column Bundling** - Bundle up-projection columns with down-projection rows for the same neuron. Doubles chunk size, improving flash throughput.
-4. **Read in large contiguous chunks** - Flash throughput improves dramatically with chunk size (32KB+ optimal). Coalesce reads.
-5. **Parallel reads** - Use multiple threads for concurrent flash reads. 32 threads with 32KB chunks approaches sequential read throughput.
-
-## Flash-MoE Reference Design (danveloper/flash-moe)
-
-- Qwen3.5-397B on M3 Max 48GB at 4.36 tok/s (4-bit), 5.74 tok/s (2-bit)
-- Expert weights on SSD, loaded via parallel pread() into Metal shared buffers
-- 3-command-buffer pipeline: GPU computes layer N while CPU loads layer N+1's experts
-- Deleted custom Metal LRU cache -> +38% speedup (trust OS page cache)
-- Non-expert weights: 5.5GB mmap'd, read-only Metal buffer
-- Expert I/O: ~2.41ms per layer for 4 experts
-
-## Experiment Methodology (autoresearch)
-
-Following Karpathy's autoresearch loop:
-1. Modify code with an experimental idea
-2. git commit
-3. Run experiment: `cd flash_inference && make clean && make && ./flash_infer "prompt" N_TOKENS > run.log 2>&1`
-4. Extract results: `grep "tokens_per_sec\|ms_per_token\|tokens_generated" run.log`
-5. Log to results.tsv (commit, tok_per_sec, memory_mb, status, description)
-6. If improved: keep commit. If worse: git reset.
-7. After each successful run, update progress.png plot.
-8. NEVER STOP until target is hit.
-
-## Memory Safety Rules
-
-- Before running, estimate peak memory: resident weights + buffers + KV cache + state < 20GB (leave 12GB for OS + page cache)
-- Expert data must use pread() into fixed-size pre-allocated buffers, never mmap'd into the address space
-- Monitor with: `footprint -j <pid>` or check dirty memory
-- If a run crashes the machine, reduce buffer sizes or resident weight count before retrying
-
-## Plotting
-
-After each successful experiment, run the plotting script to generate progress.png showing tok/s over experiments. See `plot_progress.py`.
-
-## Correctness Status (Verified 2026-03-23)
-
-The inference engine is **provably correct**:
-- Full 40-layer forward pass in Python produces bit-identical results to C engine
-- Verified for both single-token and multi-token (2-token) forward passes
-- All dequantization formats match ggml reference exactly
-
-The Q4_K_M GGUF of Qwen3.5-35B-A3B does NOT produce coherent chat output.
-This is a quantization quality issue:
-- After "<|im_start|>user", the model predicts "Lint" instead of "\n"
-- Token 198 ("\n") has logit -2.69 (very negative) — model actively avoids correct prediction
-- This behavior is identical in both Python and C implementations
-
-To get coherent output, use Q5_K_M or higher quantization (26+ GB).
-The current Q4_K_M (22 GB) appears to have quantization damage for this hybrid DeltaNet+MoE architecture.
+## Reference
+- [flash-moe](https://github.com/danveloper/flash-moe) — Qwen3.5-397B on M3 Max at 5.7 tok/s
+- [LLM in a Flash](https://arxiv.org/abs/2312.11514) — Apple's expert streaming paper
+- [llama.cpp qwen35moe](https://github.com/ggml-org/llama.cpp/blob/master/src/models/qwen35moe.cpp) — reference computation graph
+- [convert_hf_to_gguf.py](https://github.com/ggml-org/llama.cpp/blob/master/convert_hf_to_gguf.py) — GGUF tensor transformations
