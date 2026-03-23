@@ -751,8 +751,20 @@ typedef struct {
     id<MTLComputePipelineState> ps_q5k_expert;  // Q5_K expert down matvec (per-expert)
     id<MTLComputePipelineState> ps_swiglu;       // fused SwiGLU activation
     id<MTLComputePipelineState> ps_q4k_batched;  // batched Q4_K: all K experts in 1 dispatch
-    id<MTLBuffer> buf_expert_offsets;   // [K] uint32 byte offsets per expert
-    id<MTLBuffer> buf_expert_outputs;   // [K * EXPERT_FFN_DIM] batched gate/up outputs
+    id<MTLComputePipelineState> ps_q5k_batched;  // batched Q5_K: all K experts in 1 dispatch
+    // Contiguous buffers for batched dispatch
+    id<MTLBuffer> buf_all_gate_weights; // [K * gate_sz] all experts' gate weights concatenated
+    id<MTLBuffer> buf_all_up_weights;   // [K * up_sz]
+    id<MTLBuffer> buf_all_down_weights; // [K * down_sz]
+    id<MTLBuffer> buf_gate_offsets;     // [K] byte offset per expert in contiguous buffer
+    id<MTLBuffer> buf_up_offsets;
+    id<MTLBuffer> buf_down_offsets;
+    id<MTLBuffer> buf_gate_outputs;     // [K * EXPERT_FFN_DIM] all gate outputs
+    id<MTLBuffer> buf_up_outputs;       // [K * EXPERT_FFN_DIM] all up outputs
+    id<MTLBuffer> buf_act_outputs;      // [K * EXPERT_FFN_DIM] SwiGLU outputs
+    id<MTLBuffer> buf_down_outputs;     // [K * HIDDEN_DIM] all down outputs
+    id<MTLBuffer> buf_expert_offsets;   // legacy
+    id<MTLBuffer> buf_expert_outputs;   // legacy
     id<MTLBuffer> buf_weight;    // LM head weight
     id<MTLBuffer> buf_input;     // [HIDDEN_DIM]
     id<MTLBuffer> buf_output;    // [VOCAB_SIZE]
@@ -911,6 +923,68 @@ static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size)
     "    }\n"
     "    float sum = simd_sum(acc);\n"
     "    if (simd_lane == 0) outputs[expert_k * out_dim + row] = sum;\n"
+    "}\n"
+    "// Batched Q5_K: same pattern, Q5_K block format (176 bytes/block)\n"
+    "kernel void q5k_batched(\n"
+    "    device const uchar* weights    [[buffer(0)]],\n"
+    "    device const float* x_input    [[buffer(1)]],\n"
+    "    device float* outputs          [[buffer(2)]],\n"
+    "    device const uint* w_offsets   [[buffer(3)]],\n"
+    "    constant uint& out_dim         [[buffer(4)]],\n"
+    "    constant uint& cols            [[buffer(5)]],\n"
+    "    constant uint& num_row_tiles   [[buffer(6)]],\n"
+    "    uint tgid [[threadgroup_position_in_grid]],\n"
+    "    uint lid [[thread_position_in_threadgroup]],\n"
+    "    uint simd_lane [[thread_index_in_simdgroup]],\n"
+    "    uint simd_group [[simdgroup_index_in_threadgroup]])\n"
+    "{\n"
+    "    uint expert_k = tgid / num_row_tiles;\n"
+    "    uint row_tile = tgid % num_row_tiles;\n"
+    "    uint row = row_tile * ROWS_PER_TG + simd_group;\n"
+    "    if (row >= out_dim) return;\n"
+    "    threadgroup float x_shared[512];\n"  // EXPERT_FFN_DIM=512 for down input
+    "    for (uint i = lid; i < cols; i += 256) x_shared[i] = x_input[i + expert_k * cols];\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    uint bpr = cols / 256;\n"
+    "    device const uchar* A = weights + w_offsets[expert_k] + uint64_t(row) * bpr * 176;\n"
+    "    float acc = 0.0f;\n"
+    "    for (uint b = simd_lane; b < bpr * 4; b += 32) {\n"
+    "        uint blk_idx = b / 4; uint group = b % 4;\n"
+    "        device const uchar* blk = A + blk_idx * 176;\n"
+    "        float d = float(*(device const half*)blk);\n"
+    "        float dmin = float(*(device const half*)(blk + 2));\n"
+    "        device const uchar* sc = blk + 4;\n"
+    "        device const uchar* qh = blk + 16;\n"
+    "        device const uchar* qs = blk + 48 + group * 32;\n"
+    "        uint is = group * 2;\n"
+    "        float sc1, m1, sc2, m2;\n"
+    "        if (is < 4) { sc1=d*float(sc[is]&63); m1=dmin*float(sc[is+4]&63); }\n"
+    "        else { sc1=d*float((sc[is+4]&0xF)|((sc[is-4]>>6)<<4)); m1=dmin*float((sc[is+4]>>4)|((sc[is]>>6)<<4)); }\n"
+    "        uint is1=is+1;\n"
+    "        if (is1 < 4) { sc2=d*float(sc[is1]&63); m2=dmin*float(sc[is1+4]&63); }\n"
+    "        else { sc2=d*float((sc[is1+4]&0xF)|((sc[is1-4]>>6)<<4)); m2=dmin*float((sc[is1+4]>>4)|((sc[is1]>>6)<<4)); }\n"
+    "        uint base = blk_idx * 256 + group * 64;\n"
+    "        for (uint l = 0; l < 32; l++) {\n"
+    "            uchar h0 = (qh[l] >> is) & 1;\n"
+    "            uchar h1 = (qh[l] >> (is+1)) & 1;\n"
+    "            acc += (sc1*float((qs[l]&0xF)|(h0<<4))-m1)*x_shared[base+l];\n"
+    "            acc += (sc2*float((qs[l]>>4)|(h1<<4))-m2)*x_shared[base+32+l];\n"
+    "        }\n"
+    "    }\n"
+    "    float sum = simd_sum(acc);\n"
+    "    if (simd_lane == 0) outputs[expert_k * out_dim + row] = sum;\n"
+    "}\n"
+    "// Batched SwiGLU: process K*dim elements\n"
+    "kernel void swiglu_batched(\n"
+    "    device const float* gate [[buffer(0)]],\n"
+    "    device const float* up [[buffer(1)]],\n"
+    "    device float* out [[buffer(2)]],\n"
+    "    constant uint& total_n [[buffer(3)]],\n"
+    "    uint tid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (tid >= total_n) return;\n"
+    "    float g = gate[tid];\n"
+    "    out[tid] = (g / (1.0f + exp(-g))) * up[tid];\n"
     "}\n";
 
     // Original non-batched shaders (kept for LM head etc)
@@ -1017,16 +1091,15 @@ static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size)
     m->ps_q4k_expert = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q4k_expert_matvec"] error:&err];
     m->ps_q5k_expert = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q5k_expert_matvec"] error:&err];
     m->ps_swiglu = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"swiglu"] error:&err];
-    // Batched expert kernel
-    id<MTLFunction> batchFn = [lib newFunctionWithName:@"q4k_batched"];
-    if (batchFn) {
-        m->ps_q4k_batched = [m->device newComputePipelineStateWithFunction:batchFn error:&err];
-        printf("  Batched Q4K expert kernel: OK (max threads/tg=%lu)\n",
-               (unsigned long)m->ps_q4k_batched.maxTotalThreadsPerThreadgroup);
-    } else {
-        m->ps_q4k_batched = nil;
-        printf("  WARNING: q4k_batched shader not found\n");
-    }
+    // Batched expert kernels
+    m->ps_q4k_batched = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q4k_batched"] error:&err];
+    m->ps_q5k_batched = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q5k_batched"] error:&err];
+    id<MTLComputePipelineState> ps_swiglu_b = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"swiglu_batched"] error:&err];
+    if (ps_swiglu_b) m->ps_swiglu = ps_swiglu_b;  // use batched version
+    printf("  Batched kernels: Q4K=%s Q5K=%s SwiGLU=%s\n",
+           m->ps_q4k_batched ? "OK" : "FAIL",
+           m->ps_q5k_batched ? "OK" : "FAIL",
+           ps_swiglu_b ? "OK" : "FAIL");
 
     // LM head
     m->buf_weight = [m->device newBufferWithBytes:weight_data length:weight_size options:MTLResourceStorageModeShared];
@@ -1054,6 +1127,23 @@ static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size)
         m->buf_expert_out[k] = [m->device newBufferWithLength:HIDDEN_DIM * 4 options:MTLResourceStorageModeShared];
     }
     m->buf_expert_input = [m->device newBufferWithLength:HIDDEN_DIM * 4 options:MTLResourceStorageModeShared];
+    // Contiguous weight buffers for batched dispatch
+    m->buf_all_gate_weights = [m->device newBufferWithLength:TOP_K_EXPERTS * gate_sz options:MTLResourceStorageModeShared];
+    m->buf_all_up_weights = [m->device newBufferWithLength:TOP_K_EXPERTS * up_sz options:MTLResourceStorageModeShared];
+    m->buf_all_down_weights = [m->device newBufferWithLength:TOP_K_EXPERTS * down_sz options:MTLResourceStorageModeShared];
+    m->buf_gate_offsets = [m->device newBufferWithLength:TOP_K_EXPERTS * 4 options:MTLResourceStorageModeShared];
+    m->buf_up_offsets = [m->device newBufferWithLength:TOP_K_EXPERTS * 4 options:MTLResourceStorageModeShared];
+    m->buf_down_offsets = [m->device newBufferWithLength:TOP_K_EXPERTS * 4 options:MTLResourceStorageModeShared];
+    // Pre-fill offsets (each expert is gate_sz apart in the contiguous buffer)
+    for (int k = 0; k < TOP_K_EXPERTS; k++) {
+        ((uint32_t*)m->buf_gate_offsets.contents)[k] = k * (uint32_t)gate_sz;
+        ((uint32_t*)m->buf_up_offsets.contents)[k] = k * (uint32_t)up_sz;
+        ((uint32_t*)m->buf_down_offsets.contents)[k] = k * (uint32_t)down_sz;
+    }
+    m->buf_gate_outputs = [m->device newBufferWithLength:TOP_K_EXPERTS * EXPERT_FFN_DIM * 4 options:MTLResourceStorageModeShared];
+    m->buf_up_outputs = [m->device newBufferWithLength:TOP_K_EXPERTS * EXPERT_FFN_DIM * 4 options:MTLResourceStorageModeShared];
+    m->buf_act_outputs = [m->device newBufferWithLength:TOP_K_EXPERTS * EXPERT_FFN_DIM * 4 options:MTLResourceStorageModeShared];
+    m->buf_down_outputs = [m->device newBufferWithLength:TOP_K_EXPERTS * HIDDEN_DIM * 4 options:MTLResourceStorageModeShared];
     m->buf_expert_offsets = [m->device newBufferWithLength:TOP_K_EXPERTS * 4 options:MTLResourceStorageModeShared];
     m->buf_expert_outputs = [m->device newBufferWithLength:TOP_K_EXPERTS * EXPERT_FFN_DIM * 4 options:MTLResourceStorageModeShared];
 
@@ -1613,11 +1703,12 @@ static void forward_moe(InferState *s, GGUFFile *gf, MetalLMHead *mtl, int L) {
         fprintf(stderr, "]\n");
     }
 
-    // 4. Combined I/O+compute threads with overlapped shared expert
+    // 4. CPU expert compute with overlapped shared expert (best approach)
+    // GPU batched dispatch tested: 198ms vs CPU 80ms. Metal commit+wait per layer kills it.
     memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
     static float s_expert_downs[TOP_K_EXPERTS][HIDDEN_DIM];
 
-    // Phase A: Launch expert threads (each does pread + compute)
+    // Phase A: Launch expert threads (pread + compute per thread, overlaps naturally)
     static ExpertWorkItem ework[TOP_K_EXPERTS];
     static pthread_t ethreads[TOP_K_EXPERTS];
     for (int k = 0; k < TOP_K_EXPERTS; k++) {
@@ -1626,7 +1717,7 @@ static void forward_moe(InferState *s, GGUFFile *gf, MetalLMHead *mtl, int L) {
         pthread_create(&ethreads[k], NULL, expert_worker, &ework[k]);
     }
 
-    // Phase B: Shared expert on main thread (overlaps with expert I/O+compute)
+    // Phase B: Shared expert on main thread
     tensor_matvec(gf, sh_gate_w, s->norm_out, s->expert_gate, SHARED_FFN_DIM, HIDDEN_DIM);
     tensor_matvec(gf, sh_up_w, s->norm_out, s->expert_up, SHARED_FFN_DIM, HIDDEN_DIM);
     silu_mul(s->expert_gate, s->expert_up, SHARED_FFN_DIM);
