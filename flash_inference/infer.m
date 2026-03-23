@@ -1176,6 +1176,12 @@ static void forward_moe(InferState *s, GGUFFile *gf, int L) {
     for (int k = 0; k < TOP_K_EXPERTS; k++) w_sum += top_w[k];
     for (int k = 0; k < TOP_K_EXPERTS; k++) top_w[k] /= w_sum;
 
+    if (debug_token && L == 0) {
+        fprintf(stderr, "  [moe_L0] experts=[");
+        for (int k = 0; k < TOP_K_EXPERTS; k++) fprintf(stderr, "%u(%.3f)%s", top_idx[k], top_w[k], k<TOP_K_EXPERTS-1?",":"");
+        fprintf(stderr, "]\n");
+    }
+
     // 4. Process all experts in one parallel pass: pread + compute per expert
     memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
     static float s_expert_downs[TOP_K_EXPERTS][HIDDEN_DIM];
@@ -1357,27 +1363,36 @@ int main(int argc, const char *argv[]) {
 
         InferState *state = state_init();
 
-        // Tokenize with chat template:
-        // <|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n
+        // Tokenize: if prompt starts with '[' treat as comma-separated token IDs
+        // Otherwise use chat template + greedy tokenizer
         uint32_t tokens[MAX_SEQ_LEN];
         uint32_t n_tok = 0;
-        // Chat template prefix
-        tokens[n_tok++] = 248045; // <|im_start|>
-        tokens[n_tok++] = 846;   // user
-        tokens[n_tok++] = 198;   // \n
-        // Tokenize the actual prompt
-        uint32_t prompt_toks = tokenize(gf, prompt, tokens + n_tok, MAX_SEQ_LEN - n_tok);
-        n_tok += prompt_toks;
-        // Chat template suffix (Qwen3.5 thinking model requires <think>)
-        tokens[n_tok++] = 248046; // <|im_end|>
-        tokens[n_tok++] = 198;   // \n
-        tokens[n_tok++] = 248045; // <|im_start|>
-        tokens[n_tok++] = 74455; // assistant
-        tokens[n_tok++] = 198;   // \n
-        tokens[n_tok++] = 248068; // <think>
-        tokens[n_tok++] = 198;   // \n
 
-        printf("Prompt: \"%s\" (%u tokens with chat template)\n\n", prompt, n_tok);
+        if (prompt[0] == '[') {
+            // Parse pre-tokenized IDs: "[248045,846,198,...]"
+            const char *p = prompt + 1;
+            while (*p && *p != ']' && n_tok < MAX_SEQ_LEN) {
+                tokens[n_tok++] = (uint32_t)atoi(p);
+                while (*p && *p != ',' && *p != ']') p++;
+                if (*p == ',') p++;
+            }
+            printf("Pre-tokenized: %u token IDs\n\n", n_tok);
+        } else {
+            // Chat template
+            tokens[n_tok++] = 248045; // <|im_start|>
+            tokens[n_tok++] = 846;   // user
+            tokens[n_tok++] = 198;   // \n
+            uint32_t prompt_toks = tokenize(gf, prompt, tokens + n_tok, MAX_SEQ_LEN - n_tok);
+            n_tok += prompt_toks;
+            tokens[n_tok++] = 248046; // <|im_end|>
+            tokens[n_tok++] = 198;   // \n
+            tokens[n_tok++] = 248045; // <|im_start|>
+            tokens[n_tok++] = 74455; // assistant
+            tokens[n_tok++] = 198;   // \n
+            tokens[n_tok++] = 248068; // <think>
+            tokens[n_tok++] = 198;   // \n
+            printf("Prompt: \"%s\" (%u tokens with chat template)\n\n", prompt, n_tok);
+        }
 
         // Prefill
         printf("--- Output ---\n");
