@@ -1247,29 +1247,34 @@ static void forward_moe(InferState *s, GGUFFile *gf, int L) {
         fprintf(stderr, "]\n");
     }
 
-    // 4. Process all experts with pthreads (lower overhead than GCD)
+    // 4. Start pread for ALL experts immediately (OS page cache serves hot experts from RAM)
+    // Then compute shared expert on CPU while preads complete in background
     memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
     static float s_expert_downs[TOP_K_EXPERTS][HIDDEN_DIM];
+
+    // Phase A: Launch all expert I/O + compute in background threads
     static ExpertWorkItem ework[TOP_K_EXPERTS];
     static pthread_t ethreads[TOP_K_EXPERTS];
-
     for (int k = 0; k < TOP_K_EXPERTS; k++) {
         ework[k] = (ExpertWorkItem){gf, gate_exps, up_exps, down_exps,
                                      top_idx[k], k, s->norm_out, s_expert_downs[k]};
         pthread_create(&ethreads[k], NULL, expert_worker, &ework[k]);
     }
-    for (int k = 0; k < TOP_K_EXPERTS; k++)
-        pthread_join(ethreads[k], NULL);
 
-    for (int k = 0; k < TOP_K_EXPERTS; k++)
-        vec_scaled_add(s->moe_out, s_expert_downs[k], top_w[k], HIDDEN_DIM);
-
-    // 5. Shared expert (serial - too small to benefit from parallelism)
+    // Phase B: Compute shared expert ON THIS THREAD while expert I/O runs in background
+    // This overlaps shared expert compute (~1ms) with expert pread I/O (~1.3ms per expert)
     tensor_matvec(gf, sh_gate_w, s->norm_out, s->expert_gate, SHARED_FFN_DIM, HIDDEN_DIM);
     tensor_matvec(gf, sh_up_w, s->norm_out, s->expert_up, SHARED_FFN_DIM, HIDDEN_DIM);
     silu_mul(s->expert_gate, s->expert_up, SHARED_FFN_DIM);
     tensor_matvec(gf, sh_down_w, s->expert_gate, s->expert_down, HIDDEN_DIM, SHARED_FFN_DIM);
     float sig = sigmoid_scalar(vec_dot((const float*)tdata(gf, sh_gate_inp), s->norm_out, HIDDEN_DIM));
+
+    // Phase C: Wait for expert threads, then accumulate
+    for (int k = 0; k < TOP_K_EXPERTS; k++)
+        pthread_join(ethreads[k], NULL);
+
+    for (int k = 0; k < TOP_K_EXPERTS; k++)
+        vec_scaled_add(s->moe_out, s_expert_downs[k], top_w[k], HIDDEN_DIM);
     vec_scaled_add(s->moe_out, s->expert_down, sig, HIDDEN_DIM);
 
     // 6. Residual
