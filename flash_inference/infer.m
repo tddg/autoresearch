@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <Accelerate/Accelerate.h>
 #import <sys/stat.h>
+#import <arm_neon.h>
 #import <fcntl.h>
 #import <math.h>
 #import <time.h>
@@ -251,17 +252,28 @@ static void dequant_matvec_q8_0(const void *A, const float *x, float *y,
     uint32_t bpr = cols / 32;
     for (uint32_t r = 0; r < rows; r++) {
         const uint8_t *row = (const uint8_t *)A + (uint64_t)r * bpr * 34;
-        float sum = 0;
+        float32x4_t acc0 = vdupq_n_f32(0), acc1 = vdupq_n_f32(0);
         for (uint32_t b = 0; b < bpr; b++) {
             const uint8_t *blk = row + b * 34;
             float d = *(const __fp16 *)blk;
+            float32x4_t vd = vdupq_n_f32(d);
             const int8_t *qs = (const int8_t *)(blk + 2);
-            uint32_t base = b * 32;
-            for (int j = 0; j < 32; j++) {
-                sum += d * (float)qs[j] * x[base + j];
+            const float *xp = x + b * 32;
+            // Process 32 int8 values in 4 groups of 8
+            for (int g = 0; g < 4; g++) {
+                int8x8_t qi = vld1_s8(qs + g * 8);
+                int16x8_t qi16 = vmovl_s8(qi);
+                // Convert to float and multiply
+                float32x4_t qf0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(qi16)));
+                float32x4_t qf1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(qi16)));
+                float32x4_t x0 = vld1q_f32(xp + g * 8);
+                float32x4_t x1 = vld1q_f32(xp + g * 8 + 4);
+                acc0 = vfmaq_f32(acc0, vmulq_f32(vd, qf0), x0);
+                acc1 = vfmaq_f32(acc1, vmulq_f32(vd, qf1), x1);
             }
         }
-        y[r] = sum;
+        float32x4_t sum4 = vaddq_f32(acc0, acc1);
+        y[r] = vaddvq_f32(sum4);
     }
 }
 
@@ -899,28 +911,23 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf,
     debug_vec("embed", s->hidden, HIDDEN_DIM);
 
     // 2. Layers
-    int num_layers_to_run = NUM_LAYERS; // can reduce for debugging
-    for (int L = 0; L < num_layers_to_run; L++) {
+    static double t_attn = 0, t_moe = 0, t_lmhead = 0;
+    static int t_count = 0;
+    for (int L = 0; L < NUM_LAYERS; L++) {
+        struct timespec ta0, ta1;
+        clock_gettime(CLOCK_MONOTONIC, &ta0);
         if ((L % FULL_ATTN_INTERVAL) == FULL_ATTN_OFFSET) {
             forward_full_attn(s, gf, L, pos);
         } else {
             forward_deltanet(s, gf, L);
         }
-        if (debug_token && L == 0)
-            debug_vec("after_attn_L0", s->hidden, HIDDEN_DIM);
+        clock_gettime(CLOCK_MONOTONIC, &ta1);
+        t_attn += (ta1.tv_sec-ta0.tv_sec) + (ta1.tv_nsec-ta0.tv_nsec)/1e9;
 
+        clock_gettime(CLOCK_MONOTONIC, &ta0);
         forward_moe(s, gf, L);
-
-        // Debug: check for NaN/explosion per layer
-        if (debug_token) {
-            float mx = 0;
-            for (int i = 0; i < HIDDEN_DIM; i++) {
-                float a = fabsf(s->hidden[i]);
-                if (a > mx) mx = a;
-            }
-            if (L % 10 == 0 || L == NUM_LAYERS-1 || mx > 100)
-                fprintf(stderr, "  [L%d] max_abs=%.2f\n", L, mx);
-        }
+        clock_gettime(CLOCK_MONOTONIC, &ta1);
+        t_moe += (ta1.tv_sec-ta0.tv_sec) + (ta1.tv_nsec-ta0.tv_nsec)/1e9;
     }
 
     debug_vec("final_hidden", s->hidden, HIDDEN_DIM);
@@ -928,12 +935,20 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf,
     // 3. Final norm
     const TensorInfo *fnorm = tfind(gf, "output_norm.weight");
     rms_norm(s->hidden, (const float*)tdata(gf, fnorm), s->norm_out, HIDDEN_DIM);
-    debug_vec("final_norm", s->norm_out, HIDDEN_DIM);
 
     // 4. LM head on CPU (Q6_K)
+    struct timespec tlm0, tlm1;
+    clock_gettime(CLOCK_MONOTONIC, &tlm0);
     const TensorInfo *lm_head = tfind(gf, "output.weight");
     dequant_matvec_q6_k(tdata(gf, lm_head), s->norm_out, s->logits, VOCAB_SIZE, HIDDEN_DIM);
-    debug_vec("logits", s->logits, 20);
+    clock_gettime(CLOCK_MONOTONIC, &tlm1);
+    t_lmhead += (tlm1.tv_sec-tlm0.tv_sec) + (tlm1.tv_nsec-tlm0.tv_nsec)/1e9;
+
+    t_count++;
+    if (t_count % 5 == 0) {
+        fprintf(stderr, "  [timing] attn=%.0fms moe=%.0fms lmhead=%.0fms per_token (avg over %d)\n",
+                1000*t_attn/t_count, 1000*t_moe/t_count, 1000*t_lmhead/t_count, t_count);
+    }
 
     // 5. Greedy sample
     uint32_t best = 0;
