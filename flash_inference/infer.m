@@ -1837,18 +1837,37 @@ static void forward_moe(InferState *s, GGUFFile *gf, MetalLMHead *mtl, int L) {
         fprintf(stderr, "]\n");
     }
 
-    // 4. CPU expert compute with overlapped shared expert (best approach)
-    // GPU batched dispatch tested: 198ms vs CPU 80ms. Metal commit+wait per layer kills it.
+    // 4. CPU expert compute with configurable thread count
+    #define MOE_THREADS 8
     memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
     static float s_expert_downs[TOP_K_EXPERTS][HIDDEN_DIM];
 
-    // Phase A: Launch expert threads (pread + compute per thread, overlaps naturally)
+    // Each thread handles ceil(K/MOE_THREADS) experts sequentially
+    typedef struct { ExpertWorkItem *items; int start; int end; } ThreadBatch;
     static ExpertWorkItem ework[TOP_K_EXPERTS];
-    static pthread_t ethreads[TOP_K_EXPERTS];
+    static ThreadBatch batches[MOE_THREADS];
+    static pthread_t ethreads[MOE_THREADS];
+
     for (int k = 0; k < TOP_K_EXPERTS; k++) {
         ework[k] = (ExpertWorkItem){gf, gate_exps, up_exps, down_exps,
                                      top_idx[k], k, s->norm_out, s_expert_downs[k]};
-        pthread_create(&ethreads[k], NULL, expert_worker, &ework[k]);
+    }
+
+    // Use GCD with MOE_THREADS concurrent blocks
+    dispatch_group_t eg = dispatch_group_create();
+    dispatch_queue_t eq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    // Distribute experts across threads
+    int per_thread = (TOP_K_EXPERTS + MOE_THREADS - 1) / MOE_THREADS;
+    for (int t = 0; t < MOE_THREADS; t++) {
+        int start = t * per_thread;
+        int end = (t + 1) * per_thread;
+        if (end > TOP_K_EXPERTS) end = TOP_K_EXPERTS;
+        if (start >= TOP_K_EXPERTS) break;
+        dispatch_group_async(eg, eq, ^{
+            for (int k = start; k < end; k++) {
+                expert_worker(&ework[k]);
+            }
+        });
     }
 
     // Phase B: Shared expert on main thread
@@ -1859,8 +1878,7 @@ static void forward_moe(InferState *s, GGUFFile *gf, MetalLMHead *mtl, int L) {
     float sig = sigmoid_scalar(vec_dot((const float*)tdata(gf, sh_gate_inp), s->norm_out, HIDDEN_DIM));
 
     // Phase C: Wait + accumulate
-    for (int k = 0; k < TOP_K_EXPERTS; k++)
-        pthread_join(ethreads[k], NULL);
+    dispatch_group_wait(eg, DISPATCH_TIME_FOREVER);
     for (int k = 0; k < TOP_K_EXPERTS; k++)
         vec_scaled_add(s->moe_out, s_expert_downs[k], top_w[k], HIDDEN_DIM);
     vec_scaled_add(s->moe_out, s->expert_down, sig, HIDDEN_DIM);
