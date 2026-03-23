@@ -1195,7 +1195,7 @@ static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size,
 
     // DeltaNet GPU buffers
     m->buf_dn_input = [m->device newBufferWithLength:HIDDEN_DIM * 4 options:MTLResourceStorageModeShared];
-    m->buf_dn_output = [m->device newBufferWithLength:DN_QKV_DIM * 4 options:MTLResourceStorageModeShared]; // max = QKV 8192
+    m->buf_dn_output = [m->device newBufferWithLength:(DN_QKV_DIM + DN_GATE_DIM) * 4 options:MTLResourceStorageModeShared]; // max = QKV 8192
 
     printf("Metal GPU: %s (LM head + DN projections + expert compute)\n", m->device.name.UTF8String);
     printf("  Expert buffers: %d x %.1f MB = %.1f MB GPU-shared\n",
@@ -1482,7 +1482,9 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, MetalLMHead *mtl, int 
         debug_vec(lb, s->norm_out, HIDDEN_DIM);
     }
 
-    // 2. Projections (parallel GCD on CPU — GPU overhead too high per layer)
+    // 2. Projections (parallel GCD on CPU)
+    // GPU per-layer commit+wait (~2ms) exceeds CPU parallel compute (~1.3ms)
+    // Would need full deferred pipeline to benefit from GPU.
     {
         dispatch_group_t pg = dispatch_group_create();
         dispatch_queue_t pq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
@@ -1493,7 +1495,6 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, MetalLMHead *mtl, int 
         const void *gate_d = tdata(gf, gate_w);
         const void *alpha_d = tdata(gf, alpha_w);
         const void *beta_d = tdata(gf, beta_w);
-
         dispatch_group_async(pg, pq, ^{
             dequant_matvec_q8_0(qkv_d, norm, qkv_out, DN_QKV_DIM, HIDDEN_DIM);
         });
