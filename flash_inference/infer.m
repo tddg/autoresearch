@@ -1360,8 +1360,24 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
     for (uint32_t i = 1; i < VOCAB_SIZE; i++) {
         if (s->logits[i] > best_val) { best_val = s->logits[i]; best = i; }
     }
-    if (debug_token) fprintf(stderr, "  [sample] token=%u logit=%.4f\n", best, best_val);
-    debug_token = 0;
+    if (debug_token) {
+        // Top-5 predictions
+        uint32_t t5[5]; float v5[5];
+        t5[0] = best; v5[0] = best_val;
+        for (int r = 1; r < 5; r++) {
+            float bv = -1e30f; uint32_t bi = 0;
+            for (uint32_t ii = 0; ii < VOCAB_SIZE; ii++) {
+                int sk = 0;
+                for (int p = 0; p < r; p++) if (t5[p] == ii) sk = 1;
+                if (!sk && s->logits[ii] > bv) { bv = s->logits[ii]; bi = ii; }
+            }
+            t5[r] = bi; v5[r] = bv;
+        }
+        fprintf(stderr, "  [top5] ");
+        for (int r = 0; r < 5; r++)
+            fprintf(stderr, "%u('%s',%.1f) ", t5[r], gf->tokens[t5[r]], v5[r]);
+        fprintf(stderr, "\n");
+    }
     return best;
 }
 
