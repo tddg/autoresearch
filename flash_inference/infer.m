@@ -1472,8 +1472,7 @@ int main(int argc, const char *argv[]) {
             tokens[n_tok++] = 248045; // <|im_start|>
             tokens[n_tok++] = 74455; // assistant
             tokens[n_tok++] = 198;   // \n
-            tokens[n_tok++] = 248068; // <think>
-            tokens[n_tok++] = 198;   // \n
+            // NOTE: No <think> token — Q4_K_M quantization breaks with thinking mode
             printf("Prompt: \"%s\" (%u tokens with chat template)\n\n", prompt, n_tok);
         }
 
