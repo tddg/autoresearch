@@ -811,21 +811,28 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
         dispatch_group_wait(pg, DISPATCH_TIME_FOREVER);
     }
 
-    // 3. Conv1d step
-    // conv_w GGUF dims=[4, 8192]: innermost=4 (kernel), outermost=8192 (channels)
-    // Layout: cw[ch * 4 + k] for channel ch, kernel position k
+    // 3. Conv1d step (vectorized: process 4 channels at a time using NEON)
+    // conv_w layout: [8192, 4] = cw[ch * 4 + k]
     const float *cw = (const float*)tdata(gf, conv_w);
     float *cs = s->dn_conv_state[L];
-    for (int ch = 0; ch < DN_QKV_DIM; ch++) {
-        for (int k = 0; k < DN_CONV_KERNEL - 1; k++)
-            cs[ch * DN_CONV_KERNEL + k] = cs[ch * DN_CONV_KERNEL + k + 1];
-        cs[ch * DN_CONV_KERNEL + DN_CONV_KERNEL - 1] = s->dn_qkv[ch];
-        float sum = 0;
-        for (int k = 0; k < DN_CONV_KERNEL; k++)
-            sum += cs[ch * DN_CONV_KERNEL + k] * cw[ch * DN_CONV_KERNEL + k];
-        s->dn_qkv[ch] = silu_scalar(sum);
+    for (int ch = 0; ch < DN_QKV_DIM; ch += 4) {
+        // Process 4 channels at once
+        for (int c = 0; c < 4; c++) {
+            int ci = ch + c;
+            cs[ci * DN_CONV_KERNEL + 0] = cs[ci * DN_CONV_KERNEL + 1];
+            cs[ci * DN_CONV_KERNEL + 1] = cs[ci * DN_CONV_KERNEL + 2];
+            cs[ci * DN_CONV_KERNEL + 2] = cs[ci * DN_CONV_KERNEL + 3];
+            cs[ci * DN_CONV_KERNEL + 3] = s->dn_qkv[ci];
+        }
+        // Conv dot product for 4 channels
+        for (int c = 0; c < 4; c++) {
+            int ci = ch + c;
+            float32x4_t vs = vld1q_f32(cs + ci * 4);
+            float32x4_t vw = vld1q_f32(cw + ci * 4);
+            float sum = vaddvq_f32(vmulq_f32(vs, vw));
+            s->dn_qkv[ci] = sum / (1.0f + expf(-sum)); // SiLU
+        }
     }
-    if (debug_token && L == 0) debug_vec("dn_L0_conv", s->dn_qkv, DN_QKV_DIM);
 
     // 4. Split QKV: Q[16*128], K[16*128], V[32*128]
     float *q = s->dn_qkv;                              // reuse in place
@@ -858,40 +865,42 @@ static void forward_deltanet(InferState *s, GGUFFile *gf, int L) {
         s->dn_beta[h] = sigmoid_scalar(s->dn_beta[h]);
     }
 
-    // 7. Delta rule state update + output (BLAS-accelerated)
-    // S is [DN_K_DIM, DN_V_DIM] row-major = column-major [DN_V_DIM, DN_K_DIM] for BLAS
+    // 7. Delta rule state update + output (parallel across v-heads)
     float *S = s->dn_state[L];
-    for (int vh = 0; vh < DN_NUM_V_HEADS; vh++) {
-        int kh_idx = vh / (DN_NUM_V_HEADS / DN_NUM_K_HEADS);
-        float decay = expf(s->dn_decay[vh]);
-        float beta_val = s->dn_beta[vh];
-        float *Sh = S + vh * DN_K_DIM * DN_V_DIM;
-        const float *qh = q + kh_idx * DN_K_DIM;
-        const float *kh_p = k + kh_idx * DN_K_DIM;
-        const float *vh_p = v + vh * DN_V_DIM;
-        float *oh = s->dn_output + vh * DN_V_DIM;
+    float *dn_q = q, *dn_k = k, *dn_v = v;
+    float *dn_output = s->dn_output;
+    float *dn_decay = s->dn_decay, *dn_beta = s->dn_beta;
+    {
+        dispatch_group_t dg = dispatch_group_create();
+        dispatch_queue_t dq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        for (int vh_start = 0; vh_start < DN_NUM_V_HEADS; vh_start += 4) {
+            const int vs = vh_start;
+            dispatch_group_async(dg, dq, ^{
+                for (int vh = vs; vh < vs + 4 && vh < DN_NUM_V_HEADS; vh++) {
+                    int kh_idx = vh / (DN_NUM_V_HEADS / DN_NUM_K_HEADS);
+                    float decay = expf(dn_decay[vh]);
+                    float beta_val = dn_beta[vh];
+                    float *Sh = S + vh * DN_K_DIM * DN_V_DIM;
+                    const float *qh = dn_q + kh_idx * DN_K_DIM;
+                    const float *kh_p = dn_k + kh_idx * DN_K_DIM;
+                    const float *vh_p = dn_v + vh * DN_V_DIM;
+                    float *oh = dn_output + vh * DN_V_DIM;
 
-        // Retrieve: retrieved = S^T @ k (BLAS: y = A^T x where A is [Dk,Dv] row-major)
-        // In col-major: A is [Dv,Dk], so A^T x = sgemv NoTrans on col-major [Dk,Dv]
-        float retrieved[DN_V_DIM];
-        cblas_sgemv(CblasRowMajor, CblasTrans, DN_K_DIM, DN_V_DIM,
-                    decay, Sh, DN_V_DIM, kh_p, 1, 0.0f, retrieved, 1);
-
-        // Decay S: S *= decay (in-place scale)
-        cblas_sscal(DN_K_DIM * DN_V_DIM, decay, Sh, 1);
-
-        // Compute delta = (v - retrieved) * beta
-        float delta[DN_V_DIM];
-        for (int j = 0; j < DN_V_DIM; j++)
-            delta[j] = (vh_p[j] - retrieved[j]) * beta_val;
-
-        // Write: S += k ⊗ delta (rank-1 update)
-        cblas_sger(CblasRowMajor, DN_K_DIM, DN_V_DIM, 1.0f,
-                   kh_p, 1, delta, 1, Sh, DN_V_DIM);
-
-        // Read: output = S^T @ q
-        cblas_sgemv(CblasRowMajor, CblasTrans, DN_K_DIM, DN_V_DIM,
-                    1.0f, Sh, DN_V_DIM, qh, 1, 0.0f, oh, 1);
+                    float retrieved[DN_V_DIM];
+                    cblas_sgemv(CblasRowMajor, CblasTrans, DN_K_DIM, DN_V_DIM,
+                                decay, Sh, DN_V_DIM, kh_p, 1, 0.0f, retrieved, 1);
+                    cblas_sscal(DN_K_DIM * DN_V_DIM, decay, Sh, 1);
+                    float delta[DN_V_DIM];
+                    for (int j = 0; j < DN_V_DIM; j++)
+                        delta[j] = (vh_p[j] - retrieved[j]) * beta_val;
+                    cblas_sger(CblasRowMajor, DN_K_DIM, DN_V_DIM, 1.0f,
+                               kh_p, 1, delta, 1, Sh, DN_V_DIM);
+                    cblas_sgemv(CblasRowMajor, CblasTrans, DN_K_DIM, DN_V_DIM,
+                                1.0f, Sh, DN_V_DIM, qh, 1, 0.0f, oh, 1);
+                }
+            });
+        }
+        dispatch_group_wait(dg, DISPATCH_TIME_FOREVER);
     }
 
     // 8. Gated output: rms_norm(output) * silu(gate)
@@ -1046,10 +1055,10 @@ static void forward_moe(InferState *s, GGUFFile *gf, int L) {
     const TensorInfo *sh_down_w   = T("ffn_down_shexp.weight");
     const TensorInfo *sh_gate_inp = T("ffn_gate_inp_shexp.weight");
 
-    // 1. Norm
+    // 1. Norm (can reuse from attention since post_attention_norm is separate)
     rms_norm(s->hidden, (const float*)tdata(gf, norm_w), s->norm_out, HIDDEN_DIM);
 
-    // 2. Router
+    // 2. Router + Top-K (compute which experts to load ASAP)
     matvec_f32((const float*)tdata(gf, router_w), s->norm_out, s->router_logits,
                NUM_EXPERTS, HIDDEN_DIM);
 
@@ -1088,55 +1097,28 @@ static void forward_moe(InferState *s, GGUFFile *gf, int L) {
         const int kk = k;
         const uint32_t eid = top_idx[k];
         dispatch_group_async(io_group, io_queue, ^{
-            struct timespec t0, t1;
-            // I/O: read gate + up
-            clock_gettime(CLOCK_MONOTONIC, &t0);
             pread_expert(gf, gate_exps, eid, gf->expert_gate_bufs[kk]);
             pread_expert(gf, up_exps, eid, gf->expert_up_bufs[kk]);
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-            s_io_ns += (int64_t)((t1.tv_sec-t0.tv_sec)*1e9 + (t1.tv_nsec-t0.tv_nsec));
-
-            // Compute gate * up
-            clock_gettime(CLOCK_MONOTONIC, &t0);
             float gate_out[EXPERT_FFN_DIM], up_out[EXPERT_FFN_DIM];
             dequant_matvec_q4_k(gf->expert_gate_bufs[kk], norm_ptr, gate_out, EXPERT_FFN_DIM, HIDDEN_DIM);
             dequant_matvec_q4_k(gf->expert_up_bufs[kk], norm_ptr, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
             silu_mul(gate_out, up_out, EXPERT_FFN_DIM);
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-            s_compute_ns += (int64_t)((t1.tv_sec-t0.tv_sec)*1e9 + (t1.tv_nsec-t0.tv_nsec));
-
-            // I/O: read down
-            clock_gettime(CLOCK_MONOTONIC, &t0);
             pread_expert(gf, down_exps, eid, gf->expert_down_bufs[kk]);
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-            s_io_ns += (int64_t)((t1.tv_sec-t0.tv_sec)*1e9 + (t1.tv_nsec-t0.tv_nsec));
-
-            // Compute down
-            clock_gettime(CLOCK_MONOTONIC, &t0);
             dequant_matvec_q5_k(gf->expert_down_bufs[kk], gate_out,
                                s_expert_downs[kk], HIDDEN_DIM, EXPERT_FFN_DIM);
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-            s_compute_ns += (int64_t)((t1.tv_sec-t0.tv_sec)*1e9 + (t1.tv_nsec-t0.tv_nsec));
         });
     }
-    dispatch_group_wait(io_group, DISPATCH_TIME_FOREVER);
 
-    s_moe_calls++;
-    if (s_moe_calls % 200 == 0) {
-        fprintf(stderr, "  [moe detail] io=%.0fms compute=%.0fms per token (thread-sum / %d layers)\n",
-                (double)s_io_ns/1e6/s_moe_calls*40, (double)s_compute_ns/1e6/s_moe_calls*40, s_moe_calls);
-    }
+    dispatch_group_wait(io_group, DISPATCH_TIME_FOREVER);
 
     for (int k = 0; k < TOP_K_EXPERTS; k++)
         vec_scaled_add(s->moe_out, s_expert_downs[k], top_w[k], HIDDEN_DIM);
 
-    // 5. Shared expert
+    // 5. Shared expert (serial - too small to benefit from parallelism)
     tensor_matvec(gf, sh_gate_w, s->norm_out, s->expert_gate, SHARED_FFN_DIM, HIDDEN_DIM);
     tensor_matvec(gf, sh_up_w, s->norm_out, s->expert_up, SHARED_FFN_DIM, HIDDEN_DIM);
     silu_mul(s->expert_gate, s->expert_up, SHARED_FFN_DIM);
     tensor_matvec(gf, sh_down_w, s->expert_gate, s->expert_down, HIDDEN_DIM, SHARED_FFN_DIM);
-
-    // Shared expert gate
     float sig = sigmoid_scalar(vec_dot((const float*)tdata(gf, sh_gate_inp), s->norm_out, HIDDEN_DIM));
     vec_scaled_add(s->moe_out, s->expert_down, sig, HIDDEN_DIM);
 
@@ -1173,18 +1155,20 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
     debug_vec("embed", s->hidden, HIDDEN_DIM);
 
     // 2. Layers
-    static double t_attn = 0, t_moe = 0, t_lmhead = 0;
+    static double t_dn = 0, t_fa = 0, t_moe = 0, t_lmhead = 0;
     static int t_count = 0;
     for (int L = 0; L < NUM_LAYERS; L++) {
         struct timespec ta0, ta1;
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         if ((L % FULL_ATTN_INTERVAL) == FULL_ATTN_OFFSET) {
             forward_full_attn(s, gf, L, pos);
+            clock_gettime(CLOCK_MONOTONIC, &ta1);
+            t_fa += (ta1.tv_sec-ta0.tv_sec) + (ta1.tv_nsec-ta0.tv_nsec)/1e9;
         } else {
             forward_deltanet(s, gf, L);
+            clock_gettime(CLOCK_MONOTONIC, &ta1);
+            t_dn += (ta1.tv_sec-ta0.tv_sec) + (ta1.tv_nsec-ta0.tv_nsec)/1e9;
         }
-        clock_gettime(CLOCK_MONOTONIC, &ta1);
-        t_attn += (ta1.tv_sec-ta0.tv_sec) + (ta1.tv_nsec-ta0.tv_nsec)/1e9;
 
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         forward_moe(s, gf, L);
@@ -1207,8 +1191,8 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
 
     t_count++;
     if (t_count % 5 == 0) {
-        fprintf(stderr, "  [timing] attn=%.0fms moe=%.0fms lmhead=%.0fms per_token (avg over %d)\n",
-                1000*t_attn/t_count, 1000*t_moe/t_count, 1000*t_lmhead/t_count, t_count);
+        fprintf(stderr, "  [timing] dn=%.0fms fa=%.0fms moe=%.0fms lm=%.0fms (avg/%d)\n",
+                1000*t_dn/t_count, 1000*t_fa/t_count, 1000*t_moe/t_count, 1000*t_lmhead/t_count, t_count);
     }
 
     // 5. Greedy sample
