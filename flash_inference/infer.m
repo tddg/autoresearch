@@ -75,9 +75,11 @@ typedef struct {
     char **tokens;
     uint32_t n_tokens;
 
-    // Non-expert tensor data loaded into memory (~2.5 GB)
-    // Key: tensor index -> malloc'd buffer (NULL for expert tensors)
-    void **tensor_bufs;
+    // Non-expert tensor data loaded into one contiguous buffer (~2.5 GB)
+    // Metal-shared: both CPU and GPU can access without copy
+    void *weight_blob;        // page-aligned contiguous buffer
+    uint64_t weight_blob_size;
+    void **tensor_bufs;       // per-tensor pointers into weight_blob (NULL for experts)
 
     // Pre-allocated expert weight buffers for pread() streaming
     // One set per active expert for parallel processing
@@ -188,24 +190,40 @@ static GGUFFile *gguf_open(const char *path) {
     printf("GGUF: %u tensors, %u tokens, data@%llu\n",
            gf->n_tensors, gf->n_tokens, gf->tensor_data_offset);
 
-    // Selectively load ONLY non-expert tensors into memory via pread()
-    // Expert tensors (ffn_*_exps) are NOT loaded - streamed on demand
+    // Load non-expert tensors into ONE contiguous buffer (Metal-shared for GPU access)
+    // Expert tensors stay on SSD, streamed via pread on demand
     gf->tensor_bufs = calloc(tc, sizeof(void*));
     uint64_t resident_bytes = 0;
     uint64_t expert_bytes = 0;
 
+    // First pass: calculate total size
     for (uint32_t i = 0; i < tc; i++) {
         if (is_expert_tensor(gf->tensors[i].name)) {
-            // Expert tensor - skip, will use pread() on demand
-            gf->tensor_bufs[i] = NULL;
             expert_bytes += gf->tensors[i].data_size;
         } else {
-            // Non-expert tensor - load into memory
-            gf->tensor_bufs[i] = malloc(gf->tensors[i].data_size);
+            resident_bytes += gf->tensors[i].data_size + 64; // 64-byte alignment padding
+        }
+    }
+
+    // Allocate one contiguous buffer (page-aligned for Metal shared memory)
+    void *weight_blob = NULL;
+    posix_memalign(&weight_blob, 16384, resident_bytes); // 16KB alignment for Metal
+    gf->weight_blob = weight_blob;
+    gf->weight_blob_size = resident_bytes;
+
+    // Second pass: load tensors contiguously
+    uint64_t offset = 0;
+    for (uint32_t i = 0; i < tc; i++) {
+        if (is_expert_tensor(gf->tensors[i].name)) {
+            gf->tensor_bufs[i] = NULL;
+        } else {
+            // Align to 64 bytes
+            offset = (offset + 63) & ~63ULL;
+            gf->tensor_bufs[i] = (char*)weight_blob + offset;
             uint64_t file_off = gf->tensor_data_offset + gf->tensors[i].offset;
             ssize_t rd = pread(fd, gf->tensor_bufs[i], gf->tensors[i].data_size, file_off);
             if (rd < 0) { perror("pread non-expert"); }
-            resident_bytes += gf->tensors[i].data_size;
+            offset += gf->tensors[i].data_size;
         }
     }
 
@@ -765,8 +783,9 @@ typedef struct {
     id<MTLBuffer> buf_down_outputs;     // [K * HIDDEN_DIM] all down outputs
     id<MTLBuffer> buf_expert_offsets;   // legacy
     id<MTLBuffer> buf_expert_outputs;   // legacy
+    // All non-expert weights in one Metal buffer (zero-copy GPU access)
+    id<MTLBuffer> buf_weights_all;   // wraps gf->weight_blob (~2.4 GB shared memory)
     // DeltaNet GPU projection buffers
-    id<MTLBuffer> buf_dn_weight;     // largest Q8_0 weight (QKV: 8192×2048 = ~18MB Q8_0)
     id<MTLBuffer> buf_dn_input;      // [HIDDEN_DIM] input for projections
     id<MTLBuffer> buf_dn_output;     // [max output dim] projection output
     id<MTLBuffer> buf_weight;    // LM head weight
@@ -787,7 +806,7 @@ typedef struct {
     uint64_t expert_total_size;   // total bytes per expert (gate+up+down)
 } MetalLMHead;
 
-static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size) {
+static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size, const GGUFFile *gf) {
     MetalLMHead *m = calloc(1, sizeof(MetalLMHead));
     m->device = MTLCreateSystemDefaultDevice();
     m->queue = [m->device newCommandQueue];
@@ -1160,10 +1179,21 @@ static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size)
     m->buf_expert_offsets = [m->device newBufferWithLength:TOP_K_EXPERTS * 4 options:MTLResourceStorageModeShared];
     m->buf_expert_outputs = [m->device newBufferWithLength:TOP_K_EXPERTS * EXPERT_FFN_DIM * 4 options:MTLResourceStorageModeShared];
 
-    // DeltaNet GPU projection buffers
-    // QKV weight is the largest: 8192 × 2048 Q8_0 = (8192 * 2048 / 32) * 34 = 18,087,936 bytes
-    uint64_t max_q8_weight_size = (uint64_t)(DN_QKV_DIM * HIDDEN_DIM / 32) * 34;
-    m->buf_dn_weight = [m->device newBufferWithLength:max_q8_weight_size options:MTLResourceStorageModeShared];
+    // Wrap ALL non-expert weights as one Metal buffer (zero-copy shared memory)
+    if (gf->weight_blob && gf->weight_blob_size > 0) {
+        m->buf_weights_all = [m->device newBufferWithBytesNoCopy:gf->weight_blob
+                                                          length:gf->weight_blob_size
+                                                         options:MTLResourceStorageModeShared
+                                                     deallocator:nil];
+        if (m->buf_weights_all) {
+            printf("  Weight blob: %.0f MB Metal-shared (zero-copy GPU access)\n",
+                   gf->weight_blob_size / (1024.0*1024));
+        } else {
+            printf("  WARNING: weight blob not page-aligned for Metal\n");
+        }
+    }
+
+    // DeltaNet GPU buffers
     m->buf_dn_input = [m->device newBufferWithLength:HIDDEN_DIM * 4 options:MTLResourceStorageModeShared];
     m->buf_dn_output = [m->device newBufferWithLength:DN_QKV_DIM * 4 options:MTLResourceStorageModeShared]; // max = QKV 8192
 
@@ -1193,29 +1223,29 @@ static void metal_lm_head_compute(MetalLMHead *m, const float *input, float *out
     memcpy(output, m->buf_output.contents, VOCAB_SIZE * sizeof(float));
 }
 
-// GPU Q8_0 matvec for DeltaNet projections
-// Copies weight to GPU buffer, dispatches, waits, copies result back
-static void metal_q8_0_matvec(MetalLMHead *m, const void *weight, uint64_t weight_size,
-                                const float *input, float *output,
-                                uint32_t rows, uint32_t cols) {
-    memcpy(m->buf_dn_weight.contents, weight, weight_size);
-    memcpy(m->buf_dn_input.contents, input, cols * sizeof(float));
-
-    id<MTLCommandBuffer> cmd = [m->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-    [enc setComputePipelineState:m->ps_q8_0];
-    [enc setBuffer:m->buf_dn_weight offset:0 atIndex:0];
-    [enc setBuffer:m->buf_dn_input offset:0 atIndex:1];
-    [enc setBuffer:m->buf_dn_output offset:0 atIndex:2];
-    [enc setBytes:&rows length:4 atIndex:3];
-    [enc setBytes:&cols length:4 atIndex:4];
-    uint32_t num_tg = (rows + 7) / 8;
-    [enc dispatchThreadgroups:MTLSizeMake(num_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    memcpy(output, m->buf_dn_output.contents, rows * sizeof(float));
-}
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
+// (removed - unused GPU Q8_0 functions)
 
 // GPU batched Q8_0: multiple matmuls in ONE command buffer (QKV + Gate + Alpha + Beta)
 static void metal_q8_0_batch4(MetalLMHead *m,
@@ -1250,13 +1280,13 @@ static void metal_q8_0_batch4(MetalLMHead *m,
     // using offset within buf_dn_weight. QKV=18MB, Gate=9MB, total=27MB fits.
 
     // Copy both weights contiguously
-    memcpy(m->buf_dn_weight.contents, w1, w1_sz);
+    memcpy(m->buf_dn_input.contents, w1, w1_sz);
     // Can't fit w2 — buf_dn_weight is only 18MB (max Q8_0 size for QKV)
     // Need a bigger buffer or separate command buffers
 
     // For now: just dispatch QKV on GPU (the biggest matmul), rest on CPU
     [enc setComputePipelineState:m->ps_q8_0];
-    [enc setBuffer:m->buf_dn_weight offset:0 atIndex:0];
+    [enc setBuffer:m->buf_dn_input offset:0 atIndex:0];
     [enc setBuffer:m->buf_dn_input offset:0 atIndex:1];
     [enc setBuffer:m->buf_dn_output offset:0 atIndex:2];
     uint32_t c = cols;
@@ -2007,7 +2037,7 @@ int main(int argc, const char *argv[]) {
 
         // Init Metal GPU for LM head
         const TensorInfo *lm_tensor = tfind(gf, "output.weight");
-        MetalLMHead *mtl = metal_lm_init(tdata(gf, lm_tensor), lm_tensor->data_size);
+        MetalLMHead *mtl = metal_lm_init(tdata(gf, lm_tensor), lm_tensor->data_size, gf);
 
         InferState *state = state_init();
 
