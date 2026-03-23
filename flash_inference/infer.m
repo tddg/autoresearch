@@ -373,7 +373,7 @@ static void dequant_matvec_q5_k(const void *A, const float *x, float *y,
     uint32_t bpr = cols / 256;
     for (uint32_t r = 0; r < rows; r++) {
         const uint8_t *row = (const uint8_t *)A + (uint64_t)r * bpr * 176;
-        float sum = 0;
+        float32x4_t acc = vdupq_n_f32(0);
         for (uint32_t b = 0; b < bpr; b++) {
             const uint8_t *blk = row + b * 176;
             float d = *(const __fp16 *)blk;
@@ -382,25 +382,51 @@ static void dequant_matvec_q5_k(const void *A, const float *x, float *y,
             const uint8_t *qh = blk + 16;
             const uint8_t *qs = blk + 48;
             uint32_t base = b * 256;
+            uint8x8_t mask4 = vdup_n_u8(0x0F);
 
             int is = 0;
             for (int group = 0; group < 4; group++) {
                 uint8_t sc1_raw, m1_raw, sc2_raw, m2_raw;
                 get_scale_min_k4(is, scales, &sc1_raw, &m1_raw);
                 get_scale_min_k4(is + 1, scales, &sc2_raw, &m2_raw);
-                float d1 = d * sc1_raw, m1 = dmin * m1_raw;
-                float d2 = d * sc2_raw, m2 = dmin * m2_raw;
+                float32x4_t vd1 = vdupq_n_f32(d * sc1_raw);
+                float32x4_t vm1 = vdupq_n_f32(dmin * m1_raw);
+                float32x4_t vd2 = vdupq_n_f32(d * sc2_raw);
+                float32x4_t vm2 = vdupq_n_f32(dmin * m2_raw);
                 const uint8_t *q = qs + group * 32;
-                for (int l = 0; l < 32; l++) {
-                    uint8_t h0 = (qh[l] >> is) & 1;
-                    uint8_t h1 = (qh[l] >> (is + 1)) & 1;
-                    sum += (d1 * (float)((q[l] & 0xF) | (h0 << 4)) - m1) * x[base + group * 64 + l];
-                    sum += (d2 * (float)((q[l] >> 4) | (h1 << 4)) - m2) * x[base + group * 64 + 32 + l];
+                const float *x1 = x + base + group * 64;
+                const float *x2 = x + base + group * 64 + 32;
+
+                // NEON vectorized inner loop with scalar high-bit extraction
+                for (int l = 0; l < 32; l += 8) {
+                    uint8x8_t qv = vld1_u8(q + l);
+                    // Extract high bits scalar (variable shift not supported in NEON)
+                    uint8_t h0_arr[8], h1_arr[8];
+                    for (int i = 0; i < 8; i++) {
+                        h0_arr[i] = (qh[l+i] >> is) & 1;
+                        h1_arr[i] = (qh[l+i] >> (is+1)) & 1;
+                    }
+                    uint8x8_t h0 = vld1_u8(h0_arr);
+                    uint8x8_t h1 = vld1_u8(h1_arr);
+                    // Low nibble: (q & 0xF) | (h0 << 4)
+                    uint8x8_t lo = vorr_u8(vand_u8(qv, mask4), vshl_n_u8(h0, 4));
+                    uint16x8_t lo16 = vmovl_u8(lo);
+                    float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16)));
+                    float32x4_t f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16)));
+                    acc = vfmaq_f32(acc, vsubq_f32(vmulq_f32(vd1, f0), vm1), vld1q_f32(x1 + l));
+                    acc = vfmaq_f32(acc, vsubq_f32(vmulq_f32(vd1, f1), vm1), vld1q_f32(x1 + l + 4));
+                    // High nibble: (q >> 4) | (h1 << 4)
+                    uint8x8_t hi = vorr_u8(vshr_n_u8(qv, 4), vshl_n_u8(h1, 4));
+                    uint16x8_t hi16 = vmovl_u8(hi);
+                    float32x4_t g0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16)));
+                    float32x4_t g1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16)));
+                    acc = vfmaq_f32(acc, vsubq_f32(vmulq_f32(vd2, g0), vm2), vld1q_f32(x2 + l));
+                    acc = vfmaq_f32(acc, vsubq_f32(vmulq_f32(vd2, g1), vm2), vld1q_f32(x2 + l + 4));
                 }
                 is += 2;
             }
         }
-        y[r] = sum;
+        y[r] = vaddvq_f32(acc);
     }
 }
 
@@ -1052,6 +1078,8 @@ static void forward_moe(InferState *s, GGUFFile *gf, int L) {
     // 4. Process all experts in one parallel pass: pread + compute per expert
     memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
     static float s_expert_downs[TOP_K_EXPERTS][HIDDEN_DIM];
+    static int64_t s_io_ns = 0, s_compute_ns = 0;
+    static int s_moe_calls = 0;
     const float *norm_ptr = s->norm_out;
 
     dispatch_group_t io_group = dispatch_group_create();
@@ -1060,21 +1088,44 @@ static void forward_moe(InferState *s, GGUFFile *gf, int L) {
         const int kk = k;
         const uint32_t eid = top_idx[k];
         dispatch_group_async(io_group, io_queue, ^{
-            // Read gate + up from SSD
+            struct timespec t0, t1;
+            // I/O: read gate + up
+            clock_gettime(CLOCK_MONOTONIC, &t0);
             pread_expert(gf, gate_exps, eid, gf->expert_gate_bufs[kk]);
             pread_expert(gf, up_exps, eid, gf->expert_up_bufs[kk]);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            s_io_ns += (int64_t)((t1.tv_sec-t0.tv_sec)*1e9 + (t1.tv_nsec-t0.tv_nsec));
+
             // Compute gate * up
+            clock_gettime(CLOCK_MONOTONIC, &t0);
             float gate_out[EXPERT_FFN_DIM], up_out[EXPERT_FFN_DIM];
             dequant_matvec_q4_k(gf->expert_gate_bufs[kk], norm_ptr, gate_out, EXPERT_FFN_DIM, HIDDEN_DIM);
             dequant_matvec_q4_k(gf->expert_up_bufs[kk], norm_ptr, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
             silu_mul(gate_out, up_out, EXPERT_FFN_DIM);
-            // Read down from SSD + compute
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            s_compute_ns += (int64_t)((t1.tv_sec-t0.tv_sec)*1e9 + (t1.tv_nsec-t0.tv_nsec));
+
+            // I/O: read down
+            clock_gettime(CLOCK_MONOTONIC, &t0);
             pread_expert(gf, down_exps, eid, gf->expert_down_bufs[kk]);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            s_io_ns += (int64_t)((t1.tv_sec-t0.tv_sec)*1e9 + (t1.tv_nsec-t0.tv_nsec));
+
+            // Compute down
+            clock_gettime(CLOCK_MONOTONIC, &t0);
             dequant_matvec_q5_k(gf->expert_down_bufs[kk], gate_out,
                                s_expert_downs[kk], HIDDEN_DIM, EXPERT_FFN_DIM);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            s_compute_ns += (int64_t)((t1.tv_sec-t0.tv_sec)*1e9 + (t1.tv_nsec-t0.tv_nsec));
         });
     }
     dispatch_group_wait(io_group, DISPATCH_TIME_FOREVER);
+
+    s_moe_calls++;
+    if (s_moe_calls % 200 == 0) {
+        fprintf(stderr, "  [moe detail] io=%.0fms compute=%.0fms per token (thread-sum / %d layers)\n",
+                (double)s_io_ns/1e6/s_moe_calls*40, (double)s_compute_ns/1e6/s_moe_calls*40, s_moe_calls);
+    }
 
     for (int k = 0; k < TOP_K_EXPERTS; k++)
         vec_scaled_add(s->moe_out, s_expert_downs[k], top_w[k], HIDDEN_DIM);
