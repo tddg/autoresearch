@@ -78,11 +78,12 @@ typedef struct {
     void **tensor_bufs;
 
     // Pre-allocated expert weight buffers for pread() streaming
-    // gate/up: [EXPERT_FFN_DIM, HIDDEN_DIM] Q4_K per expert
-    // down:    [HIDDEN_DIM, EXPERT_FFN_DIM] Q5_K per expert
-    void *expert_gate_buf;  // single expert gate weights buffer
-    void *expert_up_buf;    // single expert up weights buffer
-    void *expert_down_buf;  // single expert down weights buffer
+    // One set per active expert for parallel processing
+    void *expert_gate_bufs[TOP_K_EXPERTS];
+    void *expert_up_bufs[TOP_K_EXPERTS];
+    void *expert_down_bufs[TOP_K_EXPERTS];
+    uint64_t expert_gate_sz;
+    uint64_t expert_down_sz;
 } GGUFFile;
 
 static uint64_t type_size(uint32_t type, uint64_t n) {
@@ -205,14 +206,19 @@ static GGUFFile *gguf_open(const char *path) {
     printf("On-SSD (expert): %.1f MB (streamed via pread)\n", expert_bytes / (1024.0 * 1024.0));
 
     // Pre-allocate aligned expert weight buffers for streaming
-    // gate/up per expert: type_size(Q4_K, HIDDEN_DIM * EXPERT_FFN_DIM)
+    // One set per active expert (TOP_K_EXPERTS = 8) for parallel processing
     uint64_t gate_up_sz = type_size(12, (uint64_t)HIDDEN_DIM * EXPERT_FFN_DIM);
     uint64_t down_sz = type_size(13, (uint64_t)EXPERT_FFN_DIM * HIDDEN_DIM);
-    posix_memalign(&gf->expert_gate_buf, 4096, gate_up_sz);
-    posix_memalign(&gf->expert_up_buf, 4096, gate_up_sz);
-    posix_memalign(&gf->expert_down_buf, 4096, down_sz);
-    printf("Expert buffers: 3 x %.0f KB = %.1f MB\n",
-           gate_up_sz / 1024.0, (2 * gate_up_sz + down_sz) / (1024.0 * 1024.0));
+    for (int k = 0; k < TOP_K_EXPERTS; k++) {
+        posix_memalign(&gf->expert_gate_bufs[k], 4096, gate_up_sz);
+        posix_memalign(&gf->expert_up_bufs[k], 4096, gate_up_sz);
+        posix_memalign(&gf->expert_down_bufs[k], 4096, down_sz);
+    }
+    gf->expert_gate_sz = gate_up_sz;
+    gf->expert_down_sz = down_sz;
+    printf("Expert buffers: %d x 3 x %.0f KB = %.1f MB\n",
+           TOP_K_EXPERTS, gate_up_sz / 1024.0,
+           TOP_K_EXPERTS * (2 * gate_up_sz + down_sz) / (1024.0 * 1024.0));
 
     return gf;
 }
@@ -921,26 +927,55 @@ static void forward_moe(InferState *s, GGUFFile *gf, int L) {
     for (int k = 0; k < TOP_K_EXPERTS; k++) w_sum += top_w[k];
     for (int k = 0; k < TOP_K_EXPERTS; k++) top_w[k] /= w_sum;
 
-    // 4. Process experts - stream each from SSD via pread()
+    // 4. Process experts with GCD parallel I/O
     memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
+
+    // Parallel pread all gate+up weights using GCD
+    dispatch_group_t io_group = dispatch_group_create();
+    dispatch_queue_t io_queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     for (int k = 0; k < TOP_K_EXPERTS; k++) {
-        uint32_t eid = top_idx[k];
+        const int kk = k;
+        const uint32_t eid = top_idx[k];
+        dispatch_group_async(io_group, io_queue, ^{
+            pread_expert(gf, gate_exps, eid, gf->expert_gate_bufs[kk]);
+            pread_expert(gf, up_exps, eid, gf->expert_up_bufs[kk]);
+        });
+    }
+    dispatch_group_wait(io_group, DISPATCH_TIME_FOREVER);
 
-        // Gate + Up: [2048] -> [512] each (Q4_K) - streamed from SSD
-        expert_matvec_stream(gf, gate_exps, eid, gf->expert_gate_buf,
-                            s->norm_out, s->expert_gate, EXPERT_FFN_DIM, HIDDEN_DIM);
-        expert_matvec_stream(gf, up_exps, eid, gf->expert_up_buf,
-                            s->norm_out, s->expert_up, EXPERT_FFN_DIM, HIDDEN_DIM);
+    // Parallel compute gate*up for all 8 experts using GCD
+    // Use static buffers to avoid block capture issues with arrays
+    static float s_expert_inter[TOP_K_EXPERTS][EXPERT_FFN_DIM];
+    static float s_expert_downs[TOP_K_EXPERTS][HIDDEN_DIM];
+    const float *norm_ptr = s->norm_out; // capture pointer, not array
 
-        // SiLU(gate) * up
-        silu_mul(s->expert_gate, s->expert_up, EXPERT_FFN_DIM);
+    for (int k = 0; k < TOP_K_EXPERTS; k++) {
+        const int kk = k;
+        dispatch_group_async(io_group, io_queue, ^{
+            float gate_out[EXPERT_FFN_DIM], up_out[EXPERT_FFN_DIM];
+            dequant_matvec_q4_k(gf->expert_gate_bufs[kk], norm_ptr, gate_out, EXPERT_FFN_DIM, HIDDEN_DIM);
+            dequant_matvec_q4_k(gf->expert_up_bufs[kk], norm_ptr, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
+            silu_mul(gate_out, up_out, EXPERT_FFN_DIM);
+            memcpy(s_expert_inter[kk], gate_out, EXPERT_FFN_DIM * sizeof(float));
+        });
+    }
+    dispatch_group_wait(io_group, DISPATCH_TIME_FOREVER);
 
-        // Down: [512] -> [2048] (Q5_K) - streamed from SSD
-        expert_matvec_stream(gf, down_exps, eid, gf->expert_down_buf,
-                            s->expert_gate, s->expert_down, HIDDEN_DIM, EXPERT_FFN_DIM);
+    // Parallel pread down + compute
+    for (int k = 0; k < TOP_K_EXPERTS; k++) {
+        const int kk = k;
+        const uint32_t eid = top_idx[k];
+        dispatch_group_async(io_group, io_queue, ^{
+            pread_expert(gf, down_exps, eid, gf->expert_down_bufs[kk]);
+            dequant_matvec_q5_k(gf->expert_down_bufs[kk], s_expert_inter[kk],
+                               s_expert_downs[kk], HIDDEN_DIM, EXPERT_FFN_DIM);
+        });
+    }
+    dispatch_group_wait(io_group, DISPATCH_TIME_FOREVER);
 
-        // Accumulate
-        vec_scaled_add(s->moe_out, s->expert_down, top_w[k], HIDDEN_DIM);
+    // Serial accumulate
+    for (int k = 0; k < TOP_K_EXPERTS; k++) {
+        vec_scaled_add(s->moe_out, s_expert_downs[k], top_w[k], HIDDEN_DIM);
     }
 
     // 5. Shared expert
