@@ -730,24 +730,19 @@ static InferState *state_init(void) {
 }
 
 // ============================================================================
-// Metal GPU Context (for LM head only - 248K rows benefits from GPU parallelism)
+// Metal GPU Context
 // ============================================================================
 typedef struct {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> ps_q6k;
-    id<MTLBuffer> buf_weight;
-    id<MTLBuffer> buf_input;
-    id<MTLBuffer> buf_output;
-    // Expert compute pipelines
-    id<MTLComputePipelineState> ps_q4k;
-    id<MTLComputePipelineState> ps_q5k;
-    id<MTLBuffer> buf_expert_input;  // [HIDDEN_DIM] for expert gate/up input
-    id<MTLBuffer> buf_expert_gate[TOP_K_EXPERTS];
-    id<MTLBuffer> buf_expert_up[TOP_K_EXPERTS];
-    id<MTLBuffer> buf_expert_inter[TOP_K_EXPERTS]; // gate*up intermediate
-    id<MTLBuffer> buf_expert_down_w[TOP_K_EXPERTS];
-    id<MTLBuffer> buf_expert_down_out[TOP_K_EXPERTS];
+    id<MTLComputePipelineState> ps_q8_0;
+    id<MTLBuffer> buf_weight;    // LM head weight
+    id<MTLBuffer> buf_input;     // [HIDDEN_DIM]
+    id<MTLBuffer> buf_output;    // [VOCAB_SIZE]
+    // Q8_0 GPU matmul buffers (for DeltaNet projections)
+    id<MTLBuffer> buf_q8_input;  // [HIDDEN_DIM]
+    id<MTLBuffer> buf_q8_output; // [max_rows] - reusable
 } MetalLMHead;
 
 static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size) {
@@ -797,19 +792,48 @@ static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size)
     "        }\n"
     "    }\n"
     "    y[tid] = sum;\n"
+    "}\n"
+    // Q8_0 matvec shader
+    "kernel void q8_0_matvec(\n"
+    "    device const uchar* A [[buffer(0)]],\n"
+    "    device const float* x [[buffer(1)]],\n"
+    "    device float* y [[buffer(2)]],\n"
+    "    constant uint& rows [[buffer(3)]],\n"
+    "    constant uint& cols [[buffer(4)]],\n"
+    "    uint tid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (tid >= rows) return;\n"
+    "    uint bpr = cols / 32;\n"
+    "    device const uchar* row = A + uint64_t(tid) * bpr * 34;\n"
+    "    float sum = 0.0f;\n"
+    "    for (uint b = 0; b < bpr; b++) {\n"
+    "        device const uchar* blk = row + b * 34;\n"
+    "        float d = float(*(device const half*)blk);\n"
+    "        device const char* qs = (device const char*)(blk + 2);\n"
+    "        uint base = b * 32;\n"
+    "        for (uint j = 0; j < 32; j++) {\n"
+    "            sum += d * float(qs[j]) * x[base + j];\n"
+    "        }\n"
+    "    }\n"
+    "    y[tid] = sum;\n"
     "}\n";
 
     NSError *err = nil;
     id<MTLLibrary> lib = [m->device newLibraryWithSource:src options:nil error:&err];
     if (!lib) { fprintf(stderr, "Metal shader error: %s\n", err.localizedDescription.UTF8String); exit(1); }
     m->ps_q6k = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q6k_matvec"] error:&err];
+    m->ps_q8_0 = [m->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q8_0_matvec"] error:&err];
 
-    // Copy LM head weights to Metal buffer (NOT mmap - explicit copy to GPU-visible memory)
+    // LM head
     m->buf_weight = [m->device newBufferWithBytes:weight_data length:weight_size options:MTLResourceStorageModeShared];
     m->buf_input = [m->device newBufferWithLength:HIDDEN_DIM * 4 options:MTLResourceStorageModeShared];
     m->buf_output = [m->device newBufferWithLength:VOCAB_SIZE * 4 options:MTLResourceStorageModeShared];
 
-    printf("Metal GPU: %s (LM head on GPU)\n", m->device.name.UTF8String);
+    // Q8_0 GPU buffers for DeltaNet projections
+    m->buf_q8_input = [m->device newBufferWithLength:HIDDEN_DIM * 4 options:MTLResourceStorageModeShared];
+    m->buf_q8_output = [m->device newBufferWithLength:DN_QKV_DIM * 4 options:MTLResourceStorageModeShared]; // max output = 8192
+
+    printf("Metal GPU: %s (LM head + Q8_0 projections)\n", m->device.name.UTF8String);
     return m;
 }
 
