@@ -246,9 +246,36 @@ static GGUFFile *gguf_open(const char *path) {
            TOP_K_EXPERTS, gate_up_sz / 1024.0,
            TOP_K_EXPERTS * (2 * gate_up_sz + down_sz) / (1024.0 * 1024.0));
 
-    // Expert mmap disabled — pread is faster (mmap causes page fault overhead)
-    gf->expert_mmap = NULL;
-    gf->expert_mmap_size = 0;
+    // mmap the GGUF file and mlock expert regions into RAM
+    // Previous mmap test failed because pages weren't locked (page fault overhead).
+    // With mlock: pages are pinned in RAM, direct pointer access at memory bandwidth.
+    // Total: 3.1GB app + 18.5GB experts = 21.6GB < 32GB RAM = fits.
+    struct stat mmst; fstat(fd, &mmst);
+    gf->expert_mmap = mmap(NULL, mmst.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    gf->expert_mmap_size = mmst.st_size;
+    if (gf->expert_mmap == MAP_FAILED) {
+        gf->expert_mmap = NULL;
+        gf->expert_mmap_size = 0;
+        printf("WARNING: mmap failed, using pread\n");
+    } else {
+        // mlock all expert tensor regions to pin in RAM (avoids page fault overhead)
+        printf("Locking expert weights in RAM...\n");
+        uint64_t locked = 0;
+        for (uint32_t i = 0; i < tc; i++) {
+            if (is_expert_tensor(gf->tensors[i].name)) {
+                const char *ptr = gf->expert_mmap + gf->tensor_data_offset + gf->tensors[i].offset;
+                uint64_t sz = gf->tensors[i].data_size;
+                // Page-align the mlock region
+                uintptr_t page_start = (uintptr_t)ptr & ~(4095ULL);
+                uint64_t page_sz = ((uintptr_t)ptr + sz - page_start + 4095) & ~(4095ULL);
+                if (mlock((void*)page_start, page_sz) == 0) {
+                    locked += sz;
+                }
+            }
+        }
+        printf("Expert mmap+mlock: %.1f GB locked in RAM (%.1f GB total file)\n",
+               locked / (1024.0*1024*1024), mmst.st_size / (1024.0*1024*1024));
+    }
 
     return gf;
 }
