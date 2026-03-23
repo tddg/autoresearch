@@ -1927,6 +1927,83 @@ static void forward_moe(InferState *s, GGUFFile *gf, MetalLMHead *mtl, int L) {
     #undef T
 }
 
+// Deferred MoE: launches expert I/O+compute but does NOT wait.
+// Caller must dispatch_group_wait on the returned group before using results.
+static void forward_moe_deferred(InferState *s, GGUFFile *gf, MetalLMHead *mtl, int L,
+                                  float expert_downs[][HIDDEN_DIM],
+                                  float *shared_down, float *shared_sig,
+                                  float *out_weights, dispatch_group_t *out_group) {
+    char nm[128];
+    #define T2(suffix) (snprintf(nm,sizeof(nm),"blk.%d." suffix,L), tfind(gf,nm))
+
+    const TensorInfo *norm_w      = T2("post_attention_norm.weight");
+    const TensorInfo *router_w    = T2("ffn_gate_inp.weight");
+    const TensorInfo *gate_exps   = T2("ffn_gate_exps.weight");
+    const TensorInfo *up_exps     = T2("ffn_up_exps.weight");
+    const TensorInfo *down_exps   = T2("ffn_down_exps.weight");
+    const TensorInfo *sh_gate_w   = T2("ffn_gate_shexp.weight");
+    const TensorInfo *sh_up_w     = T2("ffn_up_shexp.weight");
+    const TensorInfo *sh_down_w   = T2("ffn_down_shexp.weight");
+    const TensorInfo *sh_gate_inp = T2("ffn_gate_inp_shexp.weight");
+
+    // 1. Norm + routing (must complete before launching threads)
+    rms_norm(s->hidden, (const float*)tdata(gf, norm_w), s->norm_out, HIDDEN_DIM);
+    matvec_f32((const float*)tdata(gf, router_w), s->norm_out, s->router_logits,
+               NUM_EXPERTS, HIDDEN_DIM);
+
+    // 2. Softmax + Top-K
+    float mx = s->router_logits[0];
+    for (int i = 1; i < NUM_EXPERTS; i++) mx = fmaxf(mx, s->router_logits[i]);
+    float sm = 0;
+    for (int i = 0; i < NUM_EXPERTS; i++) { s->router_logits[i] = expf(s->router_logits[i] - mx); sm += s->router_logits[i]; }
+    for (int i = 0; i < NUM_EXPERTS; i++) s->router_logits[i] /= sm;
+    uint32_t top_idx[TOP_K_EXPERTS];
+    for (int k = 0; k < TOP_K_EXPERTS; k++) {
+        float best = -1; uint32_t bi = 0;
+        for (int j = 0; j < NUM_EXPERTS; j++) {
+            int skip = 0;
+            for (int p = 0; p < k; p++) if (top_idx[p] == (uint32_t)j) { skip = 1; break; }
+            if (!skip && s->router_logits[j] > best) { best = s->router_logits[j]; bi = j; }
+        }
+        top_idx[k] = bi; out_weights[k] = best;
+    }
+    float w_sum = 0;
+    for (int k = 0; k < TOP_K_EXPERTS; k++) w_sum += out_weights[k];
+    for (int k = 0; k < TOP_K_EXPERTS; k++) out_weights[k] /= w_sum;
+
+    // 3. Launch expert threads (deferred — don't wait)
+    static ExpertWorkItem def_ework[TOP_K_EXPERTS];
+    for (int k = 0; k < TOP_K_EXPERTS; k++) {
+        def_ework[k] = (ExpertWorkItem){gf, gate_exps, up_exps, down_exps,
+                                         top_idx[k], k, s->norm_out, expert_downs[k]};
+    }
+
+    dispatch_group_t eg = dispatch_group_create();
+    dispatch_queue_t eq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    int per_thread = (TOP_K_EXPERTS + MOE_THREADS - 1) / MOE_THREADS;
+    for (int t = 0; t < MOE_THREADS; t++) {
+        int start = t * per_thread;
+        int end = (t + 1) * per_thread;
+        if (end > TOP_K_EXPERTS) end = TOP_K_EXPERTS;
+        if (start >= TOP_K_EXPERTS) break;
+        dispatch_group_async(eg, eq, ^{
+            for (int k = start; k < end; k++)
+                expert_worker(&def_ework[k]);
+        });
+    }
+
+    // 4. Shared expert on main thread (overlaps with expert I/O)
+    float sh_gate_out[SHARED_FFN_DIM], sh_up_out[SHARED_FFN_DIM];
+    dequant_matvec_q8_0(tdata(gf, sh_gate_w), s->norm_out, sh_gate_out, SHARED_FFN_DIM, HIDDEN_DIM);
+    dequant_matvec_q8_0(tdata(gf, sh_up_w), s->norm_out, sh_up_out, SHARED_FFN_DIM, HIDDEN_DIM);
+    silu_mul(sh_gate_out, sh_up_out, SHARED_FFN_DIM);
+    dequant_matvec_q8_0(tdata(gf, sh_down_w), sh_gate_out, shared_down, HIDDEN_DIM, SHARED_FFN_DIM);
+    *shared_sig = sigmoid_scalar(vec_dot((const float*)tdata(gf, sh_gate_inp), s->norm_out, HIDDEN_DIM));
+
+    *out_group = eg;  // caller will wait on this
+    #undef T2
+}
+
 // ============================================================================
 // Embedding Lookup (Q8_0)
 // ============================================================================
@@ -1954,11 +2031,39 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
     embed_token(gf, token_id, s->hidden);
     debug_vec("embed", s->hidden, HIDDEN_DIM);
 
-    // 2. Layers
+    // 2. Layers — deferred MoE pipeline
+    // MoE expert I/O+compute runs on CPU threads while next layer's DeltaNet runs.
+    // At the start of each layer, we finalize the previous layer's deferred MoE.
     static double t_dn = 0, t_fa = 0, t_moe = 0, t_lmhead = 0;
     static int t_count = 0;
+
+    // Deferred MoE state
+    static dispatch_group_t deferred_eg = NULL;
+    static float deferred_expert_downs[TOP_K_EXPERTS][HIDDEN_DIM];
+    static float deferred_shared_down[HIDDEN_DIM];
+    static float deferred_shared_sig;
+    static float deferred_top_w[TOP_K_EXPERTS];
+    static int deferred_active = 0;
+
     for (int L = 0; L < NUM_LAYERS; L++) {
         struct timespec ta0, ta1;
+
+        // Finalize previous layer's deferred MoE (wait for I/O+compute threads)
+        if (deferred_active) {
+            clock_gettime(CLOCK_MONOTONIC, &ta0);
+            dispatch_group_wait(deferred_eg, DISPATCH_TIME_FOREVER);
+            // Accumulate deferred expert outputs into moe_out, then residual add
+            memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
+            for (int k = 0; k < TOP_K_EXPERTS; k++)
+                vec_scaled_add(s->moe_out, deferred_expert_downs[k], deferred_top_w[k], HIDDEN_DIM);
+            vec_scaled_add(s->moe_out, deferred_shared_down, deferred_shared_sig, HIDDEN_DIM);
+            vec_add(s->hidden, s->moe_out, HIDDEN_DIM);
+            deferred_active = 0;
+            clock_gettime(CLOCK_MONOTONIC, &ta1);
+            t_moe += (ta1.tv_sec-ta0.tv_sec) + (ta1.tv_nsec-ta0.tv_nsec)/1e9;
+        }
+
+        // DeltaNet or Full Attention
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         if ((L % FULL_ATTN_INTERVAL) == FULL_ATTN_OFFSET) {
             forward_full_attn(s, gf, L, pos);
@@ -1970,15 +2075,28 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf, MetalLMHead *mtl,
             t_dn += (ta1.tv_sec-ta0.tv_sec) + (ta1.tv_nsec-ta0.tv_nsec)/1e9;
         }
 
+        // Start MoE (deferred — launches threads but doesn't wait)
         clock_gettime(CLOCK_MONOTONIC, &ta0);
-        forward_moe(s, gf, mtl, L);
+        dispatch_group_t tmp_eg = nil;
+        forward_moe_deferred(s, gf, mtl, L,
+                            deferred_expert_downs, deferred_shared_down, &deferred_shared_sig,
+                            deferred_top_w, &tmp_eg);
+        deferred_eg = tmp_eg;
+        deferred_active = 1;
         clock_gettime(CLOCK_MONOTONIC, &ta1);
         t_moe += (ta1.tv_sec-ta0.tv_sec) + (ta1.tv_nsec-ta0.tv_nsec)/1e9;
 
-        if (debug_token && (L < 4 || L == 39)) {
-            char lbl[32]; snprintf(lbl, sizeof(lbl), "L%d", L);
-            debug_vec(lbl, s->hidden, HIDDEN_DIM);
-        }
+    }
+
+    // Finalize last layer's deferred MoE
+    if (deferred_active) {
+        dispatch_group_wait(deferred_eg, DISPATCH_TIME_FOREVER);
+        memset(s->moe_out, 0, HIDDEN_DIM * sizeof(float));
+        for (int k = 0; k < TOP_K_EXPERTS; k++)
+            vec_scaled_add(s->moe_out, deferred_expert_downs[k], deferred_top_w[k], HIDDEN_DIM);
+        vec_scaled_add(s->moe_out, deferred_shared_down, deferred_shared_sig, HIDDEN_DIM);
+        vec_add(s->hidden, s->moe_out, HIDDEN_DIM);
+        deferred_active = 0;
     }
 
     debug_vec("final_hidden", s->hidden, HIDDEN_DIM);
