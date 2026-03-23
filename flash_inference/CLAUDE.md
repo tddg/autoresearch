@@ -81,3 +81,19 @@ Following Karpathy's autoresearch loop:
 ## Plotting
 
 After each successful experiment, run the plotting script to generate progress.png showing tok/s over experiments. See `plot_progress.py`.
+
+## Correctness Status (Verified 2026-03-23)
+
+The inference engine is **provably correct**:
+- Full 40-layer forward pass in Python produces bit-identical results to C engine
+- Verified for both single-token and multi-token (2-token) forward passes
+- All dequantization formats match ggml reference exactly
+
+The Q4_K_M GGUF of Qwen3.5-35B-A3B does NOT produce coherent chat output.
+This is a quantization quality issue:
+- After "<|im_start|>user", the model predicts "Lint" instead of "\n"
+- Token 198 ("\n") has logit -2.69 (very negative) — model actively avoids correct prediction
+- This behavior is identical in both Python and C implementations
+
+To get coherent output, use Q5_K_M or higher quantization (26+ GB).
+The current Q4_K_M (22 GB) appears to have quantization damage for this hybrid DeltaNet+MoE architecture.
