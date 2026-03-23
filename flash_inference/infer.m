@@ -210,10 +210,11 @@ static GGUFFile *gguf_open(const char *path) {
     // One set per active expert (TOP_K_EXPERTS = 8) for parallel processing
     uint64_t gate_up_sz = type_size(12, (uint64_t)HIDDEN_DIM * EXPERT_FFN_DIM);
     uint64_t down_sz = type_size(13, (uint64_t)EXPERT_FFN_DIM * HIDDEN_DIM);
+    size_t align = 4096; // page-aligned for DMA
     for (int k = 0; k < TOP_K_EXPERTS; k++) {
-        posix_memalign(&gf->expert_gate_bufs[k], 4096, gate_up_sz);
-        posix_memalign(&gf->expert_up_bufs[k], 4096, gate_up_sz);
-        posix_memalign(&gf->expert_down_bufs[k], 4096, down_sz);
+        posix_memalign(&gf->expert_gate_bufs[k], align, gate_up_sz);
+        posix_memalign(&gf->expert_up_bufs[k], align, gate_up_sz);
+        posix_memalign(&gf->expert_down_bufs[k], align, down_sz);
     }
     gf->expert_gate_sz = gate_up_sz;
     gf->expert_down_sz = down_sz;
@@ -539,6 +540,64 @@ static void tensor_matvec(const GGUFFile *gf, const TensorInfo *t,
     }
 }
 
+// Fused gate+up Q4_K matvec: reads input once, produces both gate and up outputs
+// Saves ~50% memory bandwidth for input vector
+static void fused_gate_up_q4k(const void *gate_w, const void *up_w, const float *x,
+                                float *gate_out, float *up_out, uint32_t rows, uint32_t cols) {
+    uint32_t bpr = cols / 256;
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint8_t *g_row = (const uint8_t *)gate_w + (uint64_t)r * bpr * 144;
+        const uint8_t *u_row = (const uint8_t *)up_w + (uint64_t)r * bpr * 144;
+        float32x4_t g_acc = vdupq_n_f32(0), u_acc = vdupq_n_f32(0);
+        for (uint32_t b = 0; b < bpr; b++) {
+            const uint8_t *g_blk = g_row + b * 144, *u_blk = u_row + b * 144;
+            float g_d = *(const __fp16*)g_blk, g_dmin = *(const __fp16*)(g_blk+2);
+            float u_d = *(const __fp16*)u_blk, u_dmin = *(const __fp16*)(u_blk+2);
+            const uint8_t *g_sc = g_blk+4, *u_sc = u_blk+4;
+            const uint8_t *g_qs = g_blk+16, *u_qs = u_blk+16;
+            uint32_t base = b * 256;
+            int is = 0;
+            for (int group = 0; group < 4; group++) {
+                uint8_t gsc1,gm1,gsc2,gm2, usc1,um1,usc2,um2;
+                get_scale_min_k4(is, g_sc, &gsc1, &gm1);
+                get_scale_min_k4(is+1, g_sc, &gsc2, &gm2);
+                get_scale_min_k4(is, u_sc, &usc1, &um1);
+                get_scale_min_k4(is+1, u_sc, &usc2, &um2);
+                float32x4_t gvd1=vdupq_n_f32(g_d*gsc1), gvm1=vdupq_n_f32(g_dmin*gm1);
+                float32x4_t gvd2=vdupq_n_f32(g_d*gsc2), gvm2=vdupq_n_f32(g_dmin*gm2);
+                float32x4_t uvd1=vdupq_n_f32(u_d*usc1), uvm1=vdupq_n_f32(u_dmin*um1);
+                float32x4_t uvd2=vdupq_n_f32(u_d*usc2), uvm2=vdupq_n_f32(u_dmin*um2);
+                const uint8_t *gq = g_qs+group*32, *uq = u_qs+group*32;
+                const float *x1 = x+base+group*64, *x2 = x+base+group*64+32;
+                uint8x8_t mask4 = vdup_n_u8(0x0F);
+                for (int l = 0; l < 32; l += 8) {
+                    float32x4_t xv0 = vld1q_f32(x1+l), xv1 = vld1q_f32(x1+l+4);
+                    float32x4_t xv2 = vld1q_f32(x2+l), xv3 = vld1q_f32(x2+l+4);
+                    // Gate
+                    uint8x8_t gqv = vld1_u8(gq+l);
+                    uint8x8_t glo = vand_u8(gqv, mask4); uint8x8_t ghi = vshr_n_u8(gqv, 4);
+                    uint16x8_t glo16=vmovl_u8(glo); uint16x8_t ghi16=vmovl_u8(ghi);
+                    g_acc = vfmaq_f32(g_acc, vsubq_f32(vmulq_f32(gvd1,vcvtq_f32_u32(vmovl_u16(vget_low_u16(glo16)))),gvm1), xv0);
+                    g_acc = vfmaq_f32(g_acc, vsubq_f32(vmulq_f32(gvd1,vcvtq_f32_u32(vmovl_u16(vget_high_u16(glo16)))),gvm1), xv1);
+                    g_acc = vfmaq_f32(g_acc, vsubq_f32(vmulq_f32(gvd2,vcvtq_f32_u32(vmovl_u16(vget_low_u16(ghi16)))),gvm2), xv2);
+                    g_acc = vfmaq_f32(g_acc, vsubq_f32(vmulq_f32(gvd2,vcvtq_f32_u32(vmovl_u16(vget_high_u16(ghi16)))),gvm2), xv3);
+                    // Up
+                    uint8x8_t uqv = vld1_u8(uq+l);
+                    uint8x8_t ulo = vand_u8(uqv, mask4); uint8x8_t uhi = vshr_n_u8(uqv, 4);
+                    uint16x8_t ulo16=vmovl_u8(ulo); uint16x8_t uhi16=vmovl_u8(uhi);
+                    u_acc = vfmaq_f32(u_acc, vsubq_f32(vmulq_f32(uvd1,vcvtq_f32_u32(vmovl_u16(vget_low_u16(ulo16)))),uvm1), xv0);
+                    u_acc = vfmaq_f32(u_acc, vsubq_f32(vmulq_f32(uvd1,vcvtq_f32_u32(vmovl_u16(vget_high_u16(ulo16)))),uvm1), xv1);
+                    u_acc = vfmaq_f32(u_acc, vsubq_f32(vmulq_f32(uvd2,vcvtq_f32_u32(vmovl_u16(vget_low_u16(uhi16)))),uvm2), xv2);
+                    u_acc = vfmaq_f32(u_acc, vsubq_f32(vmulq_f32(uvd2,vcvtq_f32_u32(vmovl_u16(vget_high_u16(uhi16)))),uvm2), xv3);
+                }
+                is += 2;
+            }
+        }
+        gate_out[r] = vaddvq_f32(g_acc);
+        up_out[r] = vaddvq_f32(u_acc);
+    }
+}
+
 // Expert matvec: pread() expert weights from SSD into pre-allocated buffer, then compute
 static void expert_matvec_stream(GGUFFile *gf, const TensorInfo *t, uint32_t expert_id,
                                   void *weight_buf,
@@ -680,6 +739,15 @@ typedef struct {
     id<MTLBuffer> buf_weight;
     id<MTLBuffer> buf_input;
     id<MTLBuffer> buf_output;
+    // Expert compute pipelines
+    id<MTLComputePipelineState> ps_q4k;
+    id<MTLComputePipelineState> ps_q5k;
+    id<MTLBuffer> buf_expert_input;  // [HIDDEN_DIM] for expert gate/up input
+    id<MTLBuffer> buf_expert_gate[TOP_K_EXPERTS];
+    id<MTLBuffer> buf_expert_up[TOP_K_EXPERTS];
+    id<MTLBuffer> buf_expert_inter[TOP_K_EXPERTS]; // gate*up intermediate
+    id<MTLBuffer> buf_expert_down_w[TOP_K_EXPERTS];
+    id<MTLBuffer> buf_expert_down_out[TOP_K_EXPERTS];
 } MetalLMHead;
 
 static MetalLMHead *metal_lm_init(const void *weight_data, uint64_t weight_size) {
@@ -1097,12 +1165,15 @@ static void forward_moe(InferState *s, GGUFFile *gf, int L) {
         const int kk = k;
         const uint32_t eid = top_idx[k];
         dispatch_group_async(io_group, io_queue, ^{
+            // Parallel pread gate + up
             pread_expert(gf, gate_exps, eid, gf->expert_gate_bufs[kk]);
             pread_expert(gf, up_exps, eid, gf->expert_up_bufs[kk]);
+            // Fused gate+up: reads input once, produces both outputs
             float gate_out[EXPERT_FFN_DIM], up_out[EXPERT_FFN_DIM];
-            dequant_matvec_q4_k(gf->expert_gate_bufs[kk], norm_ptr, gate_out, EXPERT_FFN_DIM, HIDDEN_DIM);
-            dequant_matvec_q4_k(gf->expert_up_bufs[kk], norm_ptr, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
+            fused_gate_up_q4k(gf->expert_gate_bufs[kk], gf->expert_up_bufs[kk],
+                             norm_ptr, gate_out, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
             silu_mul(gate_out, up_out, EXPERT_FFN_DIM);
+            // Down projection
             pread_expert(gf, down_exps, eid, gf->expert_down_bufs[kk]);
             dequant_matvec_q5_k(gf->expert_down_bufs[kk], gate_out,
                                s_expert_downs[kk], HIDDEN_DIM, EXPERT_FFN_DIM);
