@@ -2186,12 +2186,9 @@ static void *expert_worker(void *arg) {
         const void *down_data = w->gf->expert_mmap + w->gf->tensor_data_offset +
             w->down_t->offset + w->eid * type_size(w->down_t->type, w->down_t->dims[0] * w->down_t->dims[1]);
         float gate_out[EXPERT_FFN_DIM], up_out[EXPERT_FFN_DIM];
-        // SDOT path for gate+up (Q4K × input)
         fused_gate_up_q4k_sdot(gate_data, up_data, w->qx_input, HIDDEN_DIM/32,
                                 gate_out, up_out, EXPERT_FFN_DIM, HIDDEN_DIM);
         silu_mul(gate_out, up_out, EXPERT_FFN_DIM);
-        // SDOT path for down (Q5K × activation)
-        // Need to re-quantize the activation (gate_out after SwiGLU) for SDOT
         QuantizedBlock qx_act[EXPERT_FFN_DIM / 32];
         quantize_input_q8(gate_out, qx_act, EXPERT_FFN_DIM);
         dequant_matvec_q5k_sdot(down_data, qx_act, w->output, HIDDEN_DIM, EXPERT_FFN_DIM);
