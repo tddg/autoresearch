@@ -293,7 +293,7 @@ static void dequant_matvec_q4_k(const void *A, const float *x, float *y,
     uint32_t bpr = cols / 256;
     for (uint32_t r = 0; r < rows; r++) {
         const uint8_t *row = (const uint8_t *)A + (uint64_t)r * bpr * 144;
-        float sum = 0;
+        float32x4_t acc = vdupq_n_f32(0);
         for (uint32_t b = 0; b < bpr; b++) {
             const uint8_t *blk = row + b * 144;
             float d = *(const __fp16 *)blk;
@@ -307,17 +307,41 @@ static void dequant_matvec_q4_k(const void *A, const float *x, float *y,
                 uint8_t sc1_raw, m1_raw, sc2_raw, m2_raw;
                 get_scale_min_k4(is, scales, &sc1_raw, &m1_raw);
                 get_scale_min_k4(is + 1, scales, &sc2_raw, &m2_raw);
-                float d1 = d * sc1_raw, m1 = dmin * m1_raw;
-                float d2 = d * sc2_raw, m2 = dmin * m2_raw;
+                float32x4_t vd1 = vdupq_n_f32(d * sc1_raw);
+                float32x4_t vm1 = vdupq_n_f32(dmin * m1_raw);
+                float32x4_t vd2 = vdupq_n_f32(d * sc2_raw);
+                float32x4_t vm2 = vdupq_n_f32(dmin * m2_raw);
                 const uint8_t *q = qs + group * 32;
-                for (int l = 0; l < 32; l++) {
-                    sum += (d1 * (float)(q[l] & 0xF) - m1) * x[base + group * 64 + l];
-                    sum += (d2 * (float)(q[l] >> 4) - m2) * x[base + group * 64 + 32 + l];
+                const float *x1 = x + base + group * 64;
+                const float *x2 = x + base + group * 64 + 32;
+                uint8x8_t mask4 = vdup_n_u8(0x0F);
+
+                // Process 32 bytes = 64 elements (lo nibble + hi nibble)
+                for (int l = 0; l < 32; l += 8) {
+                    uint8x8_t qv = vld1_u8(q + l);
+                    // Low nibbles -> d1 * val - m1
+                    uint8x8_t lo = vand_u8(qv, mask4);
+                    uint16x8_t lo16 = vmovl_u8(lo);
+                    float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16)));
+                    float32x4_t f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16)));
+                    float32x4_t v0 = vsubq_f32(vmulq_f32(vd1, f0), vm1);
+                    float32x4_t v1 = vsubq_f32(vmulq_f32(vd1, f1), vm1);
+                    acc = vfmaq_f32(acc, v0, vld1q_f32(x1 + l));
+                    acc = vfmaq_f32(acc, v1, vld1q_f32(x1 + l + 4));
+                    // High nibbles -> d2 * val - m2
+                    uint8x8_t hi = vshr_n_u8(qv, 4);
+                    uint16x8_t hi16 = vmovl_u8(hi);
+                    float32x4_t g0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16)));
+                    float32x4_t g1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16)));
+                    float32x4_t w0 = vsubq_f32(vmulq_f32(vd2, g0), vm2);
+                    float32x4_t w1 = vsubq_f32(vmulq_f32(vd2, g1), vm2);
+                    acc = vfmaq_f32(acc, w0, vld1q_f32(x2 + l));
+                    acc = vfmaq_f32(acc, w1, vld1q_f32(x2 + l + 4));
                 }
                 is += 2;
             }
         }
-        y[r] = sum;
+        y[r] = vaddvq_f32(acc);
     }
 }
 
@@ -371,14 +395,12 @@ static void dequant_matvec_q6_k(const void *A, const float *x, float *y,
             float d = *(const __fp16 *)(blk + 208);
             uint32_t base = b * 256;
 
-            // Two groups of 128 elements, pointers advance per group
             for (int n = 0; n < 256; n += 128) {
-                int ql_off = n / 2;   // 0 or 64
-                int qh_off = n / 4;   // 0 or 32
-                int sc_off = n / 16;  // 0 or 8
+                int ql_off = n / 2;
+                int qh_off = n / 4;
+                int sc_off = n / 16;
                 for (int l = 0; l < 32; l++) {
                     int is = l / 16;
-                    // Each qh byte stores 4 x 2-bit high values via shifts 0,2,4,6
                     int8_t q1 = (int8_t)((ql[ql_off + l] & 0xF)     | (((qh[qh_off + l] >> 0) & 3) << 4)) - 32;
                     int8_t q2 = (int8_t)((ql[ql_off + l + 32] & 0xF)| (((qh[qh_off + l] >> 2) & 3) << 4)) - 32;
                     int8_t q3 = (int8_t)((ql[ql_off + l] >> 4)      | (((qh[qh_off + l] >> 4) & 3) << 4)) - 32;
@@ -392,6 +414,59 @@ static void dequant_matvec_q6_k(const void *A, const float *x, float *y,
         }
         y[r] = sum;
     }
+}
+
+// Multithreaded Q6_K for LM head (248K rows - worth parallelizing)
+#define LM_HEAD_THREADS 8
+typedef struct {
+    const void *A; const float *x; float *y;
+    uint32_t row_start, row_end, cols;
+} Q6KThreadArg;
+
+static void *q6k_thread_fn(void *arg) {
+    Q6KThreadArg *a = (Q6KThreadArg *)arg;
+    uint32_t bpr = a->cols / 256;
+    for (uint32_t r = a->row_start; r < a->row_end; r++) {
+        const uint8_t *row = (const uint8_t *)a->A + (uint64_t)r * bpr * 210;
+        float sum = 0;
+        for (uint32_t b = 0; b < bpr; b++) {
+            const uint8_t *blk = row + b * 210;
+            const uint8_t *ql = blk;
+            const uint8_t *qh = blk + 128;
+            const int8_t *sc = (const int8_t *)(blk + 192);
+            float d = *(const __fp16 *)(blk + 208);
+            uint32_t base = b * 256;
+            for (int n = 0; n < 256; n += 128) {
+                int ql_off = n / 2, qh_off = n / 4, sc_off = n / 16;
+                for (int l = 0; l < 32; l++) {
+                    int is = l / 16;
+                    int8_t q1 = (int8_t)((ql[ql_off+l]&0xF)    |(((qh[qh_off+l]>>0)&3)<<4))-32;
+                    int8_t q2 = (int8_t)((ql[ql_off+l+32]&0xF) |(((qh[qh_off+l]>>2)&3)<<4))-32;
+                    int8_t q3 = (int8_t)((ql[ql_off+l]>>4)     |(((qh[qh_off+l]>>4)&3)<<4))-32;
+                    int8_t q4 = (int8_t)((ql[ql_off+l+32]>>4)  |(((qh[qh_off+l]>>6)&3)<<4))-32;
+                    sum += d*sc[sc_off+is]*q1*a->x[base+n+l];
+                    sum += d*sc[sc_off+is+2]*q2*a->x[base+n+l+32];
+                    sum += d*sc[sc_off+is+4]*q3*a->x[base+n+l+64];
+                    sum += d*sc[sc_off+is+6]*q4*a->x[base+n+l+96];
+                }
+            }
+        }
+        a->y[r] = sum;
+    }
+    return NULL;
+}
+
+static void dequant_matvec_q6_k_mt(const void *A, const float *x, float *y,
+                                     uint32_t rows, uint32_t cols) {
+    if (rows < 1000) { dequant_matvec_q6_k(A, x, y, rows, cols); return; }
+    pthread_t threads[LM_HEAD_THREADS];
+    Q6KThreadArg args[LM_HEAD_THREADS];
+    uint32_t per = rows / LM_HEAD_THREADS;
+    for (int t = 0; t < LM_HEAD_THREADS; t++) {
+        args[t] = (Q6KThreadArg){A, x, y, t*per, (t == LM_HEAD_THREADS-1) ? rows : (t+1)*per, cols};
+        pthread_create(&threads[t], NULL, q6k_thread_fn, &args[t]);
+    }
+    for (int t = 0; t < LM_HEAD_THREADS; t++) pthread_join(threads[t], NULL);
 }
 
 static void matvec_f32(const float *A, const float *x, float *y,
@@ -940,7 +1015,7 @@ static uint32_t forward_token(InferState *s, GGUFFile *gf,
     struct timespec tlm0, tlm1;
     clock_gettime(CLOCK_MONOTONIC, &tlm0);
     const TensorInfo *lm_head = tfind(gf, "output.weight");
-    dequant_matvec_q6_k(tdata(gf, lm_head), s->norm_out, s->logits, VOCAB_SIZE, HIDDEN_DIM);
+    dequant_matvec_q6_k_mt(tdata(gf, lm_head), s->norm_out, s->logits, VOCAB_SIZE, HIDDEN_DIM);
     clock_gettime(CLOCK_MONOTONIC, &tlm1);
     t_lmhead += (tlm1.tv_sec-tlm0.tv_sec) + (tlm1.tv_nsec-tlm0.tv_nsec)/1e9;
 
