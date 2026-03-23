@@ -283,31 +283,62 @@ static void pread_expert(const GGUFFile *gf, const TensorInfo *t, uint32_t exper
 // y[rows] = A[rows,cols] * x[cols]
 // ============================================================================
 
+// Pre-quantize float32 input vector to int8 blocks (for SDOT acceleration)
+// Each block of 32 floats → 32 int8 values + 1 float scale
+typedef struct { int8_t qs[32]; float d; } QuantizedBlock;
+
+static void quantize_input_q8(const float *x, QuantizedBlock *qx, uint32_t n) {
+    for (uint32_t b = 0; b < n / 32; b++) {
+        const float *xp = x + b * 32;
+        // Find max absolute value
+        float32x4_t vmax = vdupq_n_f32(0);
+        for (int g = 0; g < 8; g++) {
+            float32x4_t v = vabsq_f32(vld1q_f32(xp + g * 4));
+            vmax = vmaxq_f32(vmax, v);
+        }
+        float amax = vmaxvq_f32(vmax);
+        float d = amax / 127.0f;
+        float id = (d != 0) ? 127.0f / amax : 0;
+        qx[b].d = d;
+        for (int j = 0; j < 32; j++) {
+            int v = (int)roundf(xp[j] * id);
+            qx[b].qs[j] = (int8_t)(v < -128 ? -128 : v > 127 ? 127 : v);
+        }
+    }
+}
+
 static void dequant_matvec_q8_0_range(const void *A, const float *x, float *y,
                                        uint32_t row_start, uint32_t row_end, uint32_t cols) {
     uint32_t bpr = cols / 32;
+
+    // Pre-quantize input to int8 for SDOT
+    QuantizedBlock qx[bpr];
+    quantize_input_q8(x, qx, cols);
+
     for (uint32_t r = row_start; r < row_end; r++) {
         const uint8_t *row = (const uint8_t *)A + (uint64_t)r * bpr * 34;
-        float32x4_t acc0 = vdupq_n_f32(0), acc1 = vdupq_n_f32(0);
+        int32x4_t iacc = vdupq_n_s32(0);
+        float sum = 0;
         for (uint32_t b = 0; b < bpr; b++) {
             const uint8_t *blk = row + b * 34;
-            float d = *(const __fp16 *)blk;
-            float32x4_t vd = vdupq_n_f32(d);
-            const int8_t *qs = (const int8_t *)(blk + 2);
-            const float *xp = x + b * 32;
-            for (int g = 0; g < 4; g++) {
-                int8x8_t qi = vld1_s8(qs + g * 8);
-                int16x8_t qi16 = vmovl_s8(qi);
-                float32x4_t qf0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(qi16)));
-                float32x4_t qf1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(qi16)));
-                float32x4_t x0 = vld1q_f32(xp + g * 8);
-                float32x4_t x1 = vld1q_f32(xp + g * 8 + 4);
-                acc0 = vfmaq_f32(acc0, vmulq_f32(vd, qf0), x0);
-                acc1 = vfmaq_f32(acc1, vmulq_f32(vd, qf1), x1);
-            }
+            float d_w = *(const __fp16 *)blk;     // weight scale
+            float d_x = qx[b].d;                  // input scale
+            const int8_t *qs_w = (const int8_t *)(blk + 2);
+            const int8_t *qs_x = qx[b].qs;
+
+            // SDOT: vdotq_s32 processes 16 int8×int8 pairs → 4 int32 accumulators
+            // 32 elements = 2 × vdotq_s32 calls
+            int8x16_t w0 = vld1q_s8(qs_w);
+            int8x16_t w1 = vld1q_s8(qs_w + 16);
+            int8x16_t x0 = vld1q_s8(qs_x);
+            int8x16_t x1 = vld1q_s8(qs_x + 16);
+            int32x4_t dot = vdupq_n_s32(0);
+            dot = vdotq_s32(dot, w0, x0);  // 16 int8×int8 → 4 int32
+            dot = vdotq_s32(dot, w1, x1);  // another 16
+            int32_t block_dot = vaddvq_s32(dot); // horizontal sum
+            sum += d_w * d_x * (float)block_dot;
         }
-        float32x4_t sum4 = vaddq_f32(acc0, acc1);
-        y[r] = vaddvq_f32(sum4);
+        y[r] = sum;
     }
 }
 
